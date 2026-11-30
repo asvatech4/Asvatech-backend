@@ -31,7 +31,7 @@ Implemented areas visible in the current source and tests:
 
 The implementation is a compact single-process application with an `app_state` JSON snapshot, not a set of normalized entity tables. Inquiry rate limiting and background tasks are process-local. Notification send failures are persisted as status/error details, but there is no durable task queue or retry scheduler; retries are explicit through an admin endpoint.
 
-The current public contact metadata is in `app/seed_real.py`: `asvatech4@gmail.com`, phone `7030207682`, WhatsApp-only `+91 7030207682`, GitHub `https://github.com/asvatech4`, Instagram `https://www.instagram.com/asva.tech?bqrl=MXIweHZyNnRrdWZicw==`, and Slack `https://join.slack.com/t/asvatech/shared_invite/zt-4ibs76tzl-v0l_lhBdT7SxTnG5MklzwA`. The seed also records `linkedin_status: "404"` and Facebook as unavailable/not provided because no Facebook URL is configured. `COMPANY_INFO` contains no city/state/country fields.
+The current public contact metadata is in `app/seed_real.py`: `asvatech4@gmail.com`, phone `7030257682`, WhatsApp-only `+91 7030257682`, GitHub `https://github.com/asvatech4`, Instagram `https://www.instagram.com/asva.tech?bqrl=MXIweHZyNnRrdWZicw==`, and Slack `https://join.slack.com/t/asvatech/shared_invite/zt-4ibs76tzl-v0l_lhBdT7SxTnG5MklzwA`. The seed also records `linkedin_status: "404"` and Facebook as unavailable/not provided because no Facebook URL is configured. `COMPANY_INFO` contains no city/state/country fields.
 
 There is no `.git` directory in the inspected repository, so commit history or a commit-by-commit recent-change report could not be verified. The completed-work summary here reflects current files and the regression tests, not inferred commits.
 

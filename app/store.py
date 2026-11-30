@@ -5,8 +5,8 @@ from datetime import datetime
 from sqlalchemy import insert, select, update
 
 from app.database import app_state, audit_logs, get_engine
-from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE
-from app.security import hash_password
+from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE, SEEDED_FOUNDER_PASSWORD
+from app.security import hash_password, verify_password
 
 USERS_STORE: dict[str, dict] = {}
 OTP_STORE: dict[str, dict] = {}
@@ -113,7 +113,10 @@ def reload_stores() -> bool:
             project.setdefault("agreed_amount", 0.0)
             project.setdefault("received_amount", 0.0)
             project.setdefault("pending_amount", 0.0)
+        founders_changed = _sync_seeded_founders()
         _stores_initialized = True
+        if founders_changed:
+            save_stores()
         return True
 
 
@@ -166,9 +169,45 @@ def record_audit(
 def initialize_stores() -> None:
     """Load persisted data on startup, seeding only a new/empty database."""
     if _stores_initialized:
+        if _sync_seeded_founders():
+            save_stores()
         return
     if not reload_stores():
         reset_and_seed_stores()
+
+
+def _sync_seeded_founders() -> bool:
+    """Ensure seeded founder accounts use the current password and access flags."""
+    changed = False
+    replacement_hash: str | None = None
+    members_by_email = {member["email"].lower(): member for member in REAL_TEAM}
+    for index, email in enumerate(FOUNDER_EMAILS, start=1):
+        member = members_by_email[email]
+        user = USERS_STORE.get(email)
+        if user is None:
+            user = {
+                "id": index,
+                "full_name": member["name"],
+                "email": email,
+                "role": member["role"],
+                "founder_role": member["founder_role"],
+                "workspace": COMPANY_INFO["brand_name"],
+            }
+            USERS_STORE[email] = user
+            changed = True
+        stored_hash = user.get("password_hash")
+        if not isinstance(stored_hash, str) or not verify_password(SEEDED_FOUNDER_PASSWORD, stored_hash):
+            if replacement_hash is None:
+                replacement_hash = hash_password(SEEDED_FOUNDER_PASSWORD)
+            user["password_hash"] = replacement_hash
+            changed = True
+        if user.get("account_type") != "founder":
+            user["account_type"] = "founder"
+            changed = True
+        if user.get("is_verified") is not True:
+            user["is_verified"] = True
+            changed = True
+    return changed
 
 
 def reset_and_seed_stores() -> None:
@@ -188,7 +227,7 @@ def reset_and_seed_stores() -> None:
     NEXT_PROPOSAL_ID = NEXT_INQUIRY_ID = NEXT_PAYMENT_ID = 1
     NEXT_PROJECT_ID = NEXT_TEAM_ID = 1
 
-    default_password_hash = hash_password("AsvaTech@2026")
+    default_password_hash = hash_password(SEEDED_FOUNDER_PASSWORD)
     for member_id, member in enumerate(REAL_TEAM, start=1):
         email = member["email"].lower()
         USERS_STORE[email] = {

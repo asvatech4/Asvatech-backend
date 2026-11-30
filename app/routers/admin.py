@@ -1,10 +1,10 @@
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field
 
 from app import store
-from app.routers.auth import require_founder
+from app.routers.auth import ProfileUpdateRequest, require_founder, update_me
 from app.seed_real import FOUNDER_EMAILS
 from app.store import (
     INQUIRIES_STORE,
@@ -22,6 +22,23 @@ router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
 class InquiryStatusUpdate(BaseModel):
     status: CleanStr = Field(pattern="^(approved|contacted|accepted|cancelled)$")
+    owner_founder: EmailStr | None = None
+    start_date: date | None = None
+    target_end_date: date | None = None
+
+
+class InquiryFollowUpCreate(BaseModel):
+    note: CleanStr = Field(
+        min_length=1,
+        max_length=2000,
+        validation_alias=AliasChoices("note", "description", "message", "follow_up"),
+    )
+    scheduled_at: datetime | None = None
+    channel: CleanStr | None = Field(default=None, max_length=40)
+    model_config = ConfigDict(extra="allow")
+
+
+class InquiryConvertRequest(BaseModel):
     owner_founder: EmailStr | None = None
     start_date: date | None = None
     target_end_date: date | None = None
@@ -104,6 +121,7 @@ def list_inquiries(actor: dict = Depends(require_founder)):
     return INQUIRIES_STORE
 
 
+@router.patch("/inquiries/{inquiry_id}")
 @router.patch("/inquiries/{inquiry_id}/status")
 def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dict = Depends(require_founder)):
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
@@ -156,24 +174,119 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
     return inquiry
 
 
-@router.post("/inquiries/{inquiry_id}/retry-notifications", status_code=status.HTTP_202_ACCEPTED)
-def retry_inquiry_notifications(
+@router.post("/inquiries/{inquiry_id}/follow-ups", status_code=status.HTTP_201_CREATED)
+def create_inquiry_follow_up(
     inquiry_id: int,
-    background_tasks: BackgroundTasks,
+    payload: InquiryFollowUpCreate,
     actor: dict = Depends(require_founder),
 ):
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
     now = datetime.now(timezone.utc).isoformat()
-    for delivery in inquiry["notifications"].values():
+    follow_up = {
+        **payload.model_dump(mode="json"),
+        "id": len(inquiry.setdefault("follow_ups", [])) + 1,
+        "created_at": now,
+        "created_by": actor["email"],
+    }
+    inquiry["follow_ups"].append(follow_up)
+    inquiry["updated_at"] = now
+    save_stores()
+    _audit(actor, "inquiry.follow_up_created", "inquiry", inquiry_id, {"follow_up_id": follow_up["id"]})
+    return follow_up
+
+
+def _retry_inquiry_notifications(
+    inquiry_id: int,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+    channel: str | None = None,
+):
+    inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
+    if inquiry is None:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    now = datetime.now(timezone.utc).isoformat()
+    if channel is not None and channel not in inquiry["notifications"]:
+        raise HTTPException(status_code=422, detail="Notification channel must be email or whatsapp")
+    channels = [channel] if channel else list(inquiry["notifications"])
+    for notification_channel in channels:
+        delivery = inquiry["notifications"][notification_channel]
         delivery.update({"status": "queued", "error_message": None, "updated_at": now})
     inquiry["updated_at"] = now
     save_stores()
-    _audit(actor, "inquiry.notifications_retried", "inquiry", inquiry_id)
+    _audit(
+        actor,
+        "inquiry.notifications_retried",
+        "inquiry",
+        inquiry_id,
+        {"channel": channel} if channel else None,
+    )
     from app.routers.inquiries import dispatch_inquiry_notifications
-    background_tasks.add_task(dispatch_inquiry_notifications, inquiry_id)
-    return {"inquiry_id": inquiry_id, "status": "queued", "message": "Notification retry queued."}
+    background_tasks.add_task(dispatch_inquiry_notifications, inquiry_id, channels)
+    return {"inquiry_id": inquiry_id, "status": "queued", "channels": channels, "message": "Notification retry queued."}
+
+
+@router.post("/inquiries/{inquiry_id}/retry-notifications", status_code=status.HTTP_202_ACCEPTED)
+def retry_inquiry_notifications(
+    inquiry_id: int,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
+    return _retry_inquiry_notifications(inquiry_id, background_tasks, actor)
+
+
+@router.post("/inquiries/{inquiry_id}/alerts/{channel}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_inquiry_alert(
+    inquiry_id: int,
+    channel: str,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
+    return _retry_inquiry_notifications(inquiry_id, background_tasks, actor, channel)
+
+
+@router.post("/inquiries/{inquiry_id}/convert", status_code=status.HTTP_201_CREATED)
+def convert_inquiry(
+    inquiry_id: int,
+    payload: InquiryConvertRequest | None = None,
+    actor: dict = Depends(require_founder),
+):
+    inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
+    if inquiry is None:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    if inquiry["status"] in {"accepted", "cancelled"}:
+        raise HTTPException(status_code=409, detail=f"Inquiry cannot be converted from status: {inquiry['status']}")
+    payload = payload or InquiryConvertRequest()
+    owner = _validate_owner(str(payload.owner_founder or actor["email"]))
+    now = datetime.now(timezone.utc).isoformat()
+    old_status = inquiry["status"]
+    project = {
+        "id": store.NEXT_PROJECT_ID,
+        "name": inquiry["service_category"],
+        "inquiry_id": inquiry_id,
+        "inquiry_reference": inquiry["reference_code"],
+        "client_name": inquiry["name"],
+        "client_email": inquiry["email"],
+        "owner_founder": owner,
+        "status": "beginning",
+        "progress": 0,
+        "agreed_amount": 0.0,
+        "received_amount": 0.0,
+        "pending_amount": 0.0,
+        "accepted_at": now,
+        "start_date": payload.start_date.isoformat() if payload.start_date else None,
+        "target_end_date": payload.target_end_date.isoformat() if payload.target_end_date else None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    PROJECTS_STORE.append(project)
+    store.NEXT_PROJECT_ID += 1
+    inquiry.update({"status": "accepted", "accepted_at": now, "project_id": project["id"], "updated_at": now})
+    save_stores()
+    _audit(actor, "inquiry.accepted_project_created", "project", project["id"], {"inquiry_id": inquiry_id})
+    _audit(actor, "inquiry.converted", "inquiry", inquiry_id, {"from": old_status, "project_id": project["id"]})
+    return {"inquiry": inquiry, "project": project}
 
 
 @router.get("/projects")
@@ -310,6 +423,7 @@ def delete_team_member(member_id: int, actor: dict = Depends(require_founder)):
     _audit(actor, "team_member.deleted", "team_member", member_id, {"email": member["email"]})
 
 
+@router.get("/overview")
 @router.get("/dashboard/summary")
 def dashboard_summary(actor: dict = Depends(require_founder)):
     return {
@@ -327,3 +441,8 @@ def dashboard_summary(actor: dict = Depends(require_founder)):
         "received_amount": sum(float(project.get("received_amount", 0)) for project in PROJECTS_STORE),
         "pending_amount": sum(float(project.get("pending_amount", 0)) for project in PROJECTS_STORE),
     }
+
+
+@router.patch("/settings/profile")
+def update_admin_profile(payload: ProfileUpdateRequest, actor: dict = Depends(require_founder)):
+    return update_me(payload, actor)

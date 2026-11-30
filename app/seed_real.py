@@ -1,5 +1,7 @@
 ﻿from datetime import datetime, timezone
 
+SEEDED_FOUNDER_PASSWORD = "Mission#2030"
+
 COMPANY_INFO = {
     "brand_name": "AsvaTech",
     "primary_blue": "#1D4ED8",
@@ -7,11 +9,11 @@ COMPANY_INFO = {
     "accent_magenta": "#BE185D",
     "surface_mode": "light",
     "email": "asvatech4@gmail.com",
-    "phone": "7030207682",
+    "phone": "7030257682",
     "github": "https://github.com/asvatech4",
     "instagram": "https://www.instagram.com/asva.tech?bqrl=MXIweHZyNnRrdWZicw==",
     "slack": "https://join.slack.com/t/asvatech/shared_invite/zt-4ibs76tzl-v0l_lhBdT7SxTnG5MklzwA",
-    "whatsapp_only": "+91 7030207682",
+    "whatsapp_only": "+91 7030257682",
     "linkedin_status": "404",
     "facebook": {"url": None, "status": "not provided"},
     "facebook_status": "not provided",
@@ -155,7 +157,7 @@ REAL_PROJECTS_AND_CASE_STUDIES = [
 
 REAL_WORKSPACE_STATE = {
     "updated_at": datetime.now(timezone.utc).isoformat(),
-    "whatsapp_only": "+91 7030207682",
+    "whatsapp_only": "+91 7030257682",
     "active_projects": [
         {"name": "AsvaTech FastAPI & AI Core", "owner": "Abhay Rajesh Patle", "progress": 70},
         {"name": "Client Pipeline & Partnerships", "owner": "Shubham Sharnagate", "progress": 60},

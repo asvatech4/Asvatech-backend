@@ -23,7 +23,7 @@ class ProposalCreate(BaseModel):
         max_length=60,
         validation_alias=AliasChoices("budget_range", "budget"),
     )
-    brief: CleanStr = Field(..., min_length=20, max_length=4000, validation_alias=AliasChoices("brief", "description"))
+    brief: CleanStr = Field(default="", max_length=4000, validation_alias=AliasChoices("brief", "description"))
     timeline: CleanStr | None = None
 
 

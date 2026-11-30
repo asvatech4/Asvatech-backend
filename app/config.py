@@ -4,7 +4,7 @@ from pydantic import ConfigDict, Field
 class Settings(BaseSettings):
     app_name: str = "AsvaTech API"
     app_env: str = "development"
-    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173,https://asvatech.in,https://www.asvatech.in"
+    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173,https://asva-tech-site.vercel.app,https://asva-tech-site.netlify.app,https://asvatech.in,https://www.asvatech.in"
     auth_secret: str = "asvatech-dev-secret-change-in-prod"
     token_ttl_seconds: int = 604800
     expose_dev_otp: bool = True
@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_from_email: str = ""
+    inquiry_notification_emails: str = ""
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     twilio_whatsapp_from: str = ""

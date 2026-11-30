@@ -9,7 +9,7 @@ from app.config import settings
 from app.database import dispose_engine
 from app.routers import inquiries as inquiry_router
 from app.routers.inquiries import reset_inquiry_rate_limiter
-from app.security import decode_access_token
+from app.security import decode_access_token, verify_password
 from app.seed_real import FOUNDER_EMAILS
 from app import store
 from app.store import USERS_STORE, reset_and_seed_stores
@@ -30,7 +30,7 @@ def client():
 
 def test_root_and_health(client):
     assert client.get("/").status_code == 200
-    assert client.get("/health").json()["status"] == "ok"
+    assert client.get("/health").json() == {"status": "ok"}
     cors = client.options(
         "/api/company",
         headers={
@@ -41,6 +41,105 @@ def test_root_and_health(client):
     assert cors.headers["access-control-allow-origin"] == "https://asvatech.in"
 
 
+def test_seeded_founders_have_migrated_password_and_access_flags(client):
+    for email in FOUNDER_EMAILS:
+        user = USERS_STORE[email]
+        assert verify_password("Mission#2030", user["password_hash"])
+        assert user["is_verified"] is True
+        assert user["account_type"] == "founder"
+
+    USERS_STORE[FOUNDER_EMAILS[0]]["password_hash"] = "legacy-hash"
+    USERS_STORE[FOUNDER_EMAILS[0]]["is_verified"] = False
+    USERS_STORE[FOUNDER_EMAILS[0]]["account_type"] = "client"
+    store.save_stores()
+    assert store.reload_stores() is True
+    migrated = USERS_STORE[FOUNDER_EMAILS[0]]
+    assert verify_password("Mission#2030", migrated["password_hash"])
+    assert migrated["is_verified"] is True
+    assert migrated["account_type"] == "founder"
+
+
+def test_admin_frontend_route_compatibility(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "_dispatch_email", lambda inquiry: None)
+    monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
+    inquiry_response = client.post(
+        "/api/inquiries",
+        json={
+            "name": "Route Compatibility Client",
+            "email": "routes@example.com",
+            "phone": "+91 9876543210",
+            "service_category": "Web Platform",
+            "brief": "Create a secure customer portal with project updates and administration.",
+        },
+    )
+    inquiry_id = inquiry_response.json()["id"]
+    headers = _founder_headers(client)
+
+    overview = client.get("/api/admin/overview", headers=headers)
+    summary = client.get("/api/admin/dashboard/summary", headers=headers)
+    assert overview.status_code == summary.status_code == 200
+    assert overview.json() == summary.json()
+
+    approved = client.patch(
+        f"/api/admin/inquiries/{inquiry_id}", json={"status": "approved"}, headers=headers
+    )
+    assert approved.status_code == 200
+    contacted = client.patch(
+        f"/api/admin/inquiries/{inquiry_id}/status", json={"status": "contacted"}, headers=headers
+    )
+    assert contacted.status_code == 200
+
+    follow_up = client.post(
+        f"/api/admin/inquiries/{inquiry_id}/follow-ups",
+        json={"message": "Call the client next week", "channel": "phone"},
+        headers=headers,
+    )
+    assert follow_up.status_code == 201
+    assert follow_up.json()["note"] == "Call the client next week"
+    assert follow_up.json()["created_by"] == "abhayp.asvatech@gmail.com"
+
+    retried = client.post(
+        f"/api/admin/inquiries/{inquiry_id}/alerts/email/retry", headers=headers
+    )
+    assert retried.status_code == 202
+    assert retried.json()["channels"] == ["email"]
+
+    converted = client.post(
+        f"/api/admin/inquiries/{inquiry_id}/convert",
+        json={"owner_founder": "abhayp.asvatech@gmail.com"},
+        headers=headers,
+    )
+    assert converted.status_code == 201
+    assert converted.json()["inquiry"]["status"] == "accepted"
+    assert converted.json()["project"]["inquiry_id"] == inquiry_id
+
+    profile = client.patch(
+        "/api/admin/settings/profile", json={"full_name": "Founder Profile Updated"}, headers=headers
+    )
+    assert profile.status_code == 200
+    assert profile.json()["user"]["full_name"] == "Founder Profile Updated"
+
+
+def test_live_frontend_cors_and_options_preflight(client):
+    for origin in (
+        "https://asva-tech-site.vercel.app",
+        "https://asva-tech-site.netlify.app",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ):
+        response = client.options(
+            "/api/inquiries",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+        assert "POST" in response.headers["access-control-allow-methods"]
+
+
 def test_real_company_team_services_and_projects(client):
     company = client.get("/api/company").json()
     assert company["brand_name"] == "AsvaTech"
@@ -49,8 +148,8 @@ def test_real_company_team_services_and_projects(client):
     assert company["accent_magenta"] == "#BE185D"
     assert company["surface_mode"] == "light"
     assert company["tagline"] == "Engineering Web, Cloud & AI Systems."
-    assert company["phone"] == "7030207682"
-    assert company["whatsapp_only"] == "+91 7030207682"
+    assert company["phone"] == "7030257682"
+    assert company["whatsapp_only"] == "+91 7030257682"
     assert company["email"] == "asvatech4@gmail.com"
     assert company["github"] == "https://github.com/asvatech4"
     assert company["instagram"] == "https://www.instagram.com/asva.tech?bqrl=MXIweHZyNnRrdWZicw=="
@@ -91,7 +190,7 @@ def test_real_company_team_services_and_projects(client):
 def test_workspace_projects_are_real_and_mutable(client):
     login = client.post(
         "/api/auth/login",
-        json={"email": "abhayp.asvatech@gmail.com", "password": "AsvaTech@2026"},
+        json={"email": "abhayp.asvatech@gmail.com", "password": "Mission#2030"},
     )
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     assert client.get("/api/workspace/projects").status_code == 401
@@ -130,7 +229,7 @@ def test_founder_login_and_me(client):
     for founder_email in founder_emails:
         founder_login = client.post(
             "/api/auth/login",
-            json={"email": founder_email, "password": "AsvaTech@2026"},
+            json={"email": founder_email, "password": "Mission#2030"},
         )
         assert founder_login.status_code == 200
         assert founder_login.json()["account_type"] == "founder"
@@ -144,7 +243,7 @@ def test_founder_login_and_me(client):
 
     login = client.post(
         "/api/auth/login",
-        json={"email": "abhayp.asvatech@gmail.com", "password": "AsvaTech@2026"},
+        json={"email": "abhayp.asvatech@gmail.com", "password": "Mission#2030"},
     )
     assert login.status_code == 200
     token = login.json()["access_token"]
@@ -311,7 +410,7 @@ def test_proposal_assignment_and_ai_scope(client):
     assert proposal.json()["business_lead"] == "Shubham Sharnagate"
     founder_login = client.post(
         "/api/auth/login",
-        json={"email": "abhayp.asvatech@gmail.com", "password": "AsvaTech@2026"},
+        json={"email": "abhayp.asvatech@gmail.com", "password": "Mission#2030"},
     )
     founder_headers = {"Authorization": f"Bearer {founder_login.json()['access_token']}"}
     assert len(client.get("/api/proposals", headers=founder_headers).json()) == 1
@@ -325,7 +424,7 @@ def test_proposal_assignment_and_ai_scope(client):
         },
     )
     assert scope.status_code == 200
-    assert scope.json()["whatsapp_only"] == "+91 7030207682"
+    assert scope.json()["whatsapp_only"] == "+91 7030257682"
 
     answer = client.post("/api/ai/ask", json={"question": "Who are the founders?"})
     assert answer.status_code == 200
@@ -374,7 +473,7 @@ def test_persistent_state_survives_store_reload(client, monkeypatch):
 
         founder_login = client.post(
             "/api/auth/login",
-            json={"email": "abhayp.asvatech@gmail.com", "password": "AsvaTech@2026"},
+            json={"email": "abhayp.asvatech@gmail.com", "password": "Mission#2030"},
         )
         created_project = client.post(
             "/api/workspace/projects",
@@ -409,7 +508,7 @@ def test_persistent_state_survives_store_reload(client, monkeypatch):
 def _founder_headers(client):
     login = client.post(
         "/api/auth/login",
-        json={"email": "abhayp.asvatech@gmail.com", "password": "AsvaTech@2026"},
+        json={"email": "abhayp.asvatech@gmail.com", "password": "Mission#2030"},
     )
     assert login.status_code == 200
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -642,3 +741,145 @@ def test_inquiry_proposal_and_admin_text_fields_are_strict_and_normalized(client
         },
         headers=headers,
     ).status_code == 422
+
+
+def test_inquiry_accepts_live_frontend_field_names(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "dispatch_inquiry_notifications", lambda inquiry_id: None)
+    response = client.post(
+        "/api/inquiries",
+        json={
+            "full_name": "Frontend Client",
+            "work_email": "frontend@example.com",
+            "whatsapp_number": "+1 415 555 0132",
+            "project_type": "Web application",
+            "preferred_timeline": "8 weeks",
+            "project_description": "Build a secure customer portal with project updates and account management.",
+        },
+    )
+    assert response.status_code == 201
+    inquiry = response.json()
+    assert __import__("re").fullmatch(r"ASVA-[A-F0-9]{4}", inquiry["reference_code"])
+    assert inquiry["status"] == "new"
+    assert inquiry["name"] == "Frontend Client"
+    assert inquiry["email"] == "frontend@example.com"
+    assert inquiry["phone"] == inquiry["whatsapp"] == "+1 415 555 0132"
+    assert inquiry["project_type"] == "Web application"
+    assert inquiry["timeline"] == "8 weeks"
+    assert inquiry["description"].startswith("Build a secure customer portal")
+
+
+def test_inquiry_and_proposal_allow_short_or_empty_descriptions(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "dispatch_inquiry_notifications", lambda inquiry_id: None)
+    inquiry_payload = {
+        "name": "Short Brief Client",
+        "email": "short-brief@example.com",
+        "phone": "+1 415 555 0132",
+        "service_category": "Web application",
+    }
+    for value in ("na", ""):
+        response = client.post("/api/inquiries", json={**inquiry_payload, "description": value})
+        assert response.status_code == 201
+        assert response.json()["brief"] == value
+
+    omitted_inquiry_brief = client.post("/api/inquiries", json=inquiry_payload)
+    assert omitted_inquiry_brief.status_code == 201
+    assert omitted_inquiry_brief.json()["description"] == ""
+    assert client.post("/api/inquiries", json={**inquiry_payload, "description": ["invalid"]}).status_code == 422
+
+    proposal_payload = {
+        "name": "Short Brief Client",
+        "email": "short-proposal@example.com",
+        "phone": "+1 415 555 0132",
+        "service_category": "Web application",
+    }
+    for value in ("na", ""):
+        response = client.post("/api/proposals", json={**proposal_payload, "description": value})
+        assert response.status_code == 201
+        assert response.json()["brief"] == value
+
+    omitted_proposal_brief = client.post("/api/proposals", json=proposal_payload)
+    assert omitted_proposal_brief.status_code == 201
+    assert omitted_proposal_brief.json()["description"] == ""
+    assert client.post("/api/proposals", json={**proposal_payload, "description": {"text": "invalid"}}).status_code == 422
+
+
+def test_inquiry_email_contains_fields_and_all_recipients(client, monkeypatch):
+    captured = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            captured["connection"] = (host, port, timeout)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self):
+            pass
+
+        def login(self, username, password):
+            captured["login"] = (username, password)
+
+        def send_message(self, message, to_addrs=None):
+            captured["message"] = message
+            captured["recipients"] = to_addrs
+
+    monkeypatch.setattr(inquiry_router.smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", 587)
+    monkeypatch.setattr(settings, "smtp_from_email", "noreply@example.com")
+    monkeypatch.setattr(settings, "inquiry_notification_emails", "sales@example.com, ops@example.com")
+
+    response = client.post(
+        "/api/inquiries",
+        json={
+            "name": "Email Alert Client",
+            "email": "client@example.com",
+            "phone": "+91 9876543210",
+            "project_type": "Web application",
+            "timeline": "6 weeks",
+            "description": "na",
+        },
+    )
+    assert response.status_code == 201
+    inquiry = response.json()
+    persisted = next(item for item in store.INQUIRIES_STORE if item["id"] == inquiry["id"])
+    assert persisted["notifications"]["email"]["status"] == "sent"
+    assert captured["recipients"] == ["asvatech4@gmail.com", "sales@example.com", "ops@example.com"]
+    message = captured["message"]
+    assert "Reference: " + inquiry["reference_code"] in message.get_content()
+    assert "Name: Email Alert Client" in message.get_content()
+    assert "Email: client@example.com" in message.get_content()
+    assert "Phone / WhatsApp: +91 9876543210" in message.get_content()
+    assert "Project type: Web application" in message.get_content()
+    assert "Preferred timeline: 6 weeks" in message.get_content()
+    assert "Description: na" in message.get_content()
+
+
+def test_unconfigured_inquiry_email_failure_is_persisted_without_rejecting(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from_email", "")
+    response = client.post(
+        "/api/inquiries",
+        json={
+            "name": "Persisted Alert Client",
+            "email": "persist-alert@example.com",
+            "phone": "+91 9876543210",
+            "project_type": "Web application",
+            "description": "na",
+        },
+    )
+    assert response.status_code == 201
+    inquiry = response.json()
+    assert inquiry["reference_code"].startswith("ASVA-")
+    stored_before_reload = next(item for item in store.INQUIRIES_STORE if item["id"] == inquiry["id"])
+    assert stored_before_reload["notifications"]["email"]["status"] == "failed"
+    assert "SMTP_HOST and SMTP_FROM_EMAIL" in stored_before_reload["notifications"]["email"]["error_message"]
+    assert store.reload_stores() is True
+    persisted = next(item for item in store.INQUIRIES_STORE if item["id"] == inquiry["id"])
+    assert persisted["notifications"]["email"]["status"] == "failed"
+    assert "SMTP_HOST and SMTP_FROM_EMAIL" in persisted["notifications"]["email"]["error_message"]

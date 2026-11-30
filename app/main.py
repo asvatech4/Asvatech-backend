@@ -46,6 +46,8 @@ for log_handler in logging.getLogger().handlers:
 required_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://asva-tech-site.vercel.app",
+    "https://asva-tech-site.netlify.app",
     "https://asvatech.in",
     "https://www.asvatech.in",
     "https://abhay-portfolio-wine.vercel.app",
@@ -65,4 +67,4 @@ def root():
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": settings.app_name, "env": settings.app_env}
+    return {"status": "ok"}

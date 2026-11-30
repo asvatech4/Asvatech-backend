@@ -27,18 +27,35 @@ _RATE_WINDOW_SECONDS = 60
 
 
 class InquiryCreate(BaseModel):
-    name: CleanStr = Field(min_length=2, max_length=120)
-    email: EmailStr
-    phone: CleanStr = Field(min_length=6, max_length=30, validation_alias=AliasChoices("phone", "whatsapp"))
-    service_category: CleanStr = Field(min_length=2, max_length=120, validation_alias=AliasChoices("service_category", "project_type"))
+    name: CleanStr = Field(min_length=2, max_length=120, validation_alias=AliasChoices("name", "full_name"))
+    email: EmailStr = Field(validation_alias=AliasChoices("email", "work_email"))
+    phone: CleanStr = Field(
+        min_length=6,
+        max_length=30,
+        validation_alias=AliasChoices("phone", "whatsapp", "whatsapp_number"),
+    )
+    service_category: CleanStr = Field(
+        min_length=2,
+        max_length=120,
+        validation_alias=AliasChoices("service_category", "project_type"),
+    )
     budget_range: CleanStr | None = Field(
         default=None,
         min_length=2,
         max_length=60,
         validation_alias=AliasChoices("budget_range", "budget"),
     )
-    brief: CleanStr = Field(min_length=20, max_length=4000, validation_alias=AliasChoices("brief", "description"))
-    timeline: CleanStr | None = None
+    brief: CleanStr = Field(
+        default="",
+        max_length=4000,
+        validation_alias=AliasChoices("brief", "description", "project_description"),
+    )
+    timeline: CleanStr | None = Field(
+        default=None,
+        min_length=2,
+        max_length=120,
+        validation_alias=AliasChoices("timeline", "preferred_timeline"),
+    )
 
 
 def reset_inquiry_rate_limiter() -> None:
@@ -64,20 +81,29 @@ def _inquiry_by_id(inquiry_id: int) -> dict | None:
 def _dispatch_email(inquiry: dict) -> None:
     if not all((settings.smtp_host, settings.smtp_from_email)):
         raise RuntimeError("Email delivery is not configured (SMTP_HOST and SMTP_FROM_EMAIL are required).")
+    recipients = list(dict.fromkeys([
+        COMPANY_INFO["email"],
+        *(email.strip() for email in settings.inquiry_notification_emails.split(",") if email.strip()),
+    ]))
     message = EmailMessage()
     message["Subject"] = f"AsvaTech inquiry {inquiry['reference_code']}"
     message["From"] = settings.smtp_from_email
-    message["To"] = COMPANY_INFO["email"]
+    message["To"] = ", ".join(recipients)
     message.set_content(
         f"Reference: {inquiry['reference_code']}\n"
-        f"Name: {inquiry['name']}\nEmail: {inquiry['email']}\nPhone: {inquiry['phone']}\n"
-        f"Service: {inquiry['service_category']}\nBudget: {inquiry['budget_range']}\n\n{inquiry['brief']}"
+        f"Name: {inquiry['name']}\n"
+        f"Email: {inquiry['email']}\n"
+        f"Phone / WhatsApp: {inquiry['phone']}\n"
+        f"Project type: {inquiry['service_category']}\n"
+        f"Preferred timeline: {inquiry.get('timeline') or 'Not specified'}\n"
+        f"Budget: {inquiry.get('budget_range') or 'Not specified'}\n"
+        f"Description: {inquiry.get('brief') or 'Not provided'}"
     )
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
         smtp.starttls()
         if settings.smtp_username:
             smtp.login(settings.smtp_username, settings.smtp_password)
-        smtp.send_message(message)
+        smtp.send_message(message, to_addrs=recipients)
 
 
 def _dispatch_whatsapp(inquiry: dict) -> None:
@@ -97,12 +123,14 @@ def _dispatch_whatsapp(inquiry: dict) -> None:
     response.raise_for_status()
 
 
-def dispatch_inquiry_notifications(inquiry_id: int) -> None:
+def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None = None) -> None:
     inquiry = _inquiry_by_id(inquiry_id)
     if inquiry is None:
         return
     dispatchers = {"email": _dispatch_email, "whatsapp": _dispatch_whatsapp}
     for channel, dispatcher in dispatchers.items():
+        if channels is not None and channel not in channels:
+            continue
         delivery = inquiry["notifications"][channel]
         try:
             dispatcher(inquiry)

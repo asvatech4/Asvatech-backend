@@ -1,3 +1,5 @@
-app/asvatech.sqlite3
-app/asvatech.sqlite3-shm
-app/asvatech.sqlite3-wal
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
