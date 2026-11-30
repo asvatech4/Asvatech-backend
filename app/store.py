@@ -1,0 +1,235 @@
+import json
+import threading
+from datetime import datetime
+
+from sqlalchemy import insert, select, update
+
+from app.database import app_state, audit_logs, get_engine
+from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE
+from app.security import hash_password
+
+USERS_STORE: dict[str, dict] = {}
+OTP_STORE: dict[str, dict] = {}
+PROJECTS_STORE: list[dict] = []
+ACTIVITY_STORE: list[str] = []
+PROPOSALS_STORE: list[dict] = []
+INQUIRIES_STORE: list[dict] = []
+TEAM_STORE: list[dict] = []
+PROJECT_PAYMENTS_STORE: list[dict] = []
+IDEMPOTENCY_STORE: dict[str, dict] = {}
+AUDIT_LOGS_STORE: list[dict] = []
+NEXT_PROPOSAL_ID = 1
+NEXT_INQUIRY_ID = 1
+NEXT_PROJECT_ID = 1
+NEXT_TEAM_ID = 1
+NEXT_PAYMENT_ID = 1
+
+_stores_initialized = False
+_store_lock = threading.RLock()
+
+
+def _json_default(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Unsupported persistent value: {type(value).__name__}")
+
+
+def _state_payload() -> dict:
+    return {
+        "users": USERS_STORE,
+        "otps": OTP_STORE,
+        "projects": PROJECTS_STORE,
+        "activity": ACTIVITY_STORE,
+        "proposals": PROPOSALS_STORE,
+        "inquiries": INQUIRIES_STORE,
+        "team": TEAM_STORE,
+        "project_payments": PROJECT_PAYMENTS_STORE,
+        "idempotency": IDEMPOTENCY_STORE,
+        "next_proposal_id": NEXT_PROPOSAL_ID,
+        "next_inquiry_id": NEXT_INQUIRY_ID,
+        "next_project_id": NEXT_PROJECT_ID,
+        "next_team_id": NEXT_TEAM_ID,
+        "next_payment_id": NEXT_PAYMENT_ID,
+    }
+
+
+def save_stores() -> None:
+    with _store_lock:
+        payload = json.dumps(_state_payload(), default=_json_default, separators=(",", ":"))
+        engine = get_engine()
+        with engine.begin() as connection:
+            exists = connection.execute(select(app_state.c.id).where(app_state.c.id == 1)).first()
+            if exists:
+                connection.execute(update(app_state).where(app_state.c.id == 1).values(payload=payload))
+            else:
+                connection.execute(insert(app_state).values(id=1, payload=payload))
+
+
+def reload_stores() -> bool:
+    """Reload the durable snapshot, returning False if the database is empty."""
+    global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
+    global _stores_initialized
+    with _store_lock:
+        engine = get_engine()
+        with engine.connect() as connection:
+            row = connection.execute(select(app_state.c.payload).where(app_state.c.id == 1)).first()
+        if row is None:
+            _stores_initialized = False
+            return False
+        payload = json.loads(row.payload)
+        USERS_STORE.clear()
+        USERS_STORE.update(payload.get("users", {}))
+        OTP_STORE.clear()
+        OTP_STORE.update(payload.get("otps", {}))
+        for record in OTP_STORE.values():
+            expiry = record.get("expires_at")
+            if isinstance(expiry, str):
+                record["expires_at"] = datetime.fromisoformat(expiry)
+        PROJECTS_STORE[:] = payload.get("projects", [])
+        ACTIVITY_STORE[:] = payload.get("activity", [])
+        PROPOSALS_STORE[:] = payload.get("proposals", [])
+        for proposal in PROPOSALS_STORE:
+            proposal.setdefault("updated_at", proposal.get("created_at"))
+        INQUIRIES_STORE[:] = payload.get("inquiries", [])
+        TEAM_STORE[:] = payload.get("team", [])
+        PROJECT_PAYMENTS_STORE[:] = payload.get("project_payments", [])
+        IDEMPOTENCY_STORE.clear()
+        IDEMPOTENCY_STORE.update(payload.get("idempotency", {}))
+        NEXT_PROPOSAL_ID = int(payload.get("next_proposal_id", 1))
+        NEXT_INQUIRY_ID = int(payload.get("next_inquiry_id", 1))
+        NEXT_PROJECT_ID = int(payload.get("next_project_id", max((p["id"] for p in PROJECTS_STORE), default=0) + 1))
+        NEXT_TEAM_ID = int(payload.get("next_team_id", max((m["id"] for m in TEAM_STORE), default=0) + 1))
+        NEXT_PAYMENT_ID = int(payload.get("next_payment_id", max((p["id"] for p in PROJECT_PAYMENTS_STORE), default=0) + 1))
+        if "team" not in payload:
+            TEAM_STORE[:] = [{"id": i, **member} for i, member in enumerate(REAL_TEAM, start=1)]
+            NEXT_TEAM_ID = len(TEAM_STORE) + 1
+        for project in PROJECTS_STORE:
+            project.setdefault("created_at", project.get("updated_at", REAL_WORKSPACE_STATE["updated_at"]))
+            project.setdefault("updated_at", project["created_at"])
+            project.setdefault("owner_founder", next((m["email"] for m in TEAM_STORE if m["name"] == project.get("owner")), FOUNDER_EMAILS[0]))
+            project.setdefault("accepted_at", None)
+            project.setdefault("start_date", None)
+            project.setdefault("target_end_date", None)
+            project.setdefault("agreed_amount", 0.0)
+            project.setdefault("received_amount", 0.0)
+            project.setdefault("pending_amount", 0.0)
+        _stores_initialized = True
+        return True
+
+
+def get_audit_logs() -> list[dict]:
+    engine = get_engine()
+    with engine.connect() as connection:
+        rows = connection.execute(select(audit_logs).order_by(audit_logs.c.id)).mappings().all()
+    return [
+        {
+            **dict(row),
+            "details": json.loads(row["details"]),
+        }
+        for row in rows
+    ]
+
+
+def record_audit(
+    actor_founder: str,
+    action: str,
+    entity_type: str,
+    entity_id: str | int,
+    details: dict | None = None,
+) -> dict:
+    event = {
+        "actor_founder": actor_founder.lower(),
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": str(entity_id),
+        "timestamp": datetime.now().astimezone().isoformat(),
+        "details": details or {},
+    }
+    engine = get_engine()
+    with engine.begin() as connection:
+        result = connection.execute(
+            insert(audit_logs).values(
+                actor_founder=event["actor_founder"],
+                action=event["action"],
+                entity_type=event["entity_type"],
+                entity_id=event["entity_id"],
+                timestamp=event["timestamp"],
+                details=json.dumps(event["details"], separators=(",", ":")),
+            )
+        )
+        event["id"] = result.inserted_primary_key[0]
+    AUDIT_LOGS_STORE.append(event)
+    save_stores()
+    return event
+
+
+def initialize_stores() -> None:
+    """Load persisted data on startup, seeding only a new/empty database."""
+    if _stores_initialized:
+        return
+    if not reload_stores():
+        reset_and_seed_stores()
+
+
+def reset_and_seed_stores() -> None:
+    global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
+    global _stores_initialized
+
+    USERS_STORE.clear()
+    OTP_STORE.clear()
+    PROJECTS_STORE.clear()
+    ACTIVITY_STORE.clear()
+    PROPOSALS_STORE.clear()
+    INQUIRIES_STORE.clear()
+    TEAM_STORE.clear()
+    PROJECT_PAYMENTS_STORE.clear()
+    IDEMPOTENCY_STORE.clear()
+    AUDIT_LOGS_STORE[:] = get_audit_logs()
+    NEXT_PROPOSAL_ID = NEXT_INQUIRY_ID = NEXT_PAYMENT_ID = 1
+    NEXT_PROJECT_ID = NEXT_TEAM_ID = 1
+
+    default_password_hash = hash_password("AsvaTech@2026")
+    for member_id, member in enumerate(REAL_TEAM, start=1):
+        email = member["email"].lower()
+        USERS_STORE[email] = {
+            "id": member_id,
+            "full_name": member["name"],
+            "email": email,
+            "password_hash": default_password_hash,
+            "role": member["role"],
+            "founder_role": member["founder_role"],
+            "account_type": "founder",
+            "workspace": COMPANY_INFO["brand_name"],
+            "is_verified": True,
+        }
+        TEAM_STORE.append({"id": member_id, **member})
+    NEXT_TEAM_ID = len(TEAM_STORE) + 1
+
+    seeded_at = REAL_WORKSPACE_STATE["updated_at"]
+    for project_id, project in enumerate(REAL_WORKSPACE_STATE["active_projects"], start=1):
+        PROJECTS_STORE.append({
+            "id": project_id,
+            "name": project["name"],
+            "owner": project["owner"],
+            "owner_founder": next((m["email"] for m in TEAM_STORE if m["name"] == project["owner"]), FOUNDER_EMAILS[0]),
+            "progress": project["progress"],
+            "status": "completed" if project["progress"] >= 100 else "in_progress",
+            "created_at": seeded_at,
+            "updated_at": seeded_at,
+            "accepted_at": None,
+            "start_date": None,
+            "target_end_date": None,
+            "agreed_amount": 0.0,
+            "received_amount": 0.0,
+            "pending_amount": 0.0,
+        })
+    NEXT_PROJECT_ID = len(PROJECTS_STORE) + 1
+
+    ACTIVITY_STORE.extend([
+        "Abhay Rajesh Patle initialized FastAPI auth & workspace APIs",
+        "Shubham Sharnagate mapped client & partnership pipeline",
+        "Aniket Patil aligned UI/UX & OTP auth screens",
+        "Vedant S. Kharabe structured QA & operational checklists",
+    ])
+    _stores_initialized = True
+    save_stores()

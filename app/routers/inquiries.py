@@ -1,0 +1,173 @@
+import hashlib
+import json
+import logging
+import smtplib
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from secrets import token_hex
+
+import httpx
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response, status
+from pydantic import AliasChoices, BaseModel, EmailStr, Field
+
+from app.config import settings
+from app.seed_real import COMPANY_INFO
+from app.store import IDEMPOTENCY_STORE, INQUIRIES_STORE, NEXT_INQUIRY_ID, save_stores
+from app import store
+from app.validation import CleanStr
+
+router = APIRouter(prefix="/api", tags=["Client Inquiries"])
+logger = logging.getLogger(__name__)
+_rate_lock = threading.Lock()
+_request_times: dict[str, deque[float]] = defaultdict(deque)
+_RATE_WINDOW_SECONDS = 60
+
+
+class InquiryCreate(BaseModel):
+    name: CleanStr = Field(min_length=2, max_length=120)
+    email: EmailStr
+    phone: CleanStr = Field(min_length=6, max_length=30, validation_alias=AliasChoices("phone", "whatsapp"))
+    service_category: CleanStr = Field(min_length=2, max_length=120, validation_alias=AliasChoices("service_category", "project_type"))
+    budget_range: CleanStr | None = Field(
+        default=None,
+        min_length=2,
+        max_length=60,
+        validation_alias=AliasChoices("budget_range", "budget"),
+    )
+    brief: CleanStr = Field(min_length=20, max_length=4000, validation_alias=AliasChoices("brief", "description"))
+    timeline: CleanStr | None = None
+
+
+def reset_inquiry_rate_limiter() -> None:
+    with _rate_lock:
+        _request_times.clear()
+
+
+def _check_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    with _rate_lock:
+        times = _request_times[client_ip]
+        while times and now - times[0] >= _RATE_WINDOW_SECONDS:
+            times.popleft()
+        if len(times) >= max(settings.inquiry_rate_limit_per_minute, 1):
+            raise HTTPException(status_code=429, detail="Inquiry rate limit exceeded. Try again shortly.")
+        times.append(now)
+
+
+def _inquiry_by_id(inquiry_id: int) -> dict | None:
+    return next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
+
+
+def _dispatch_email(inquiry: dict) -> None:
+    if not all((settings.smtp_host, settings.smtp_from_email)):
+        raise RuntimeError("Email delivery is not configured (SMTP_HOST and SMTP_FROM_EMAIL are required).")
+    message = EmailMessage()
+    message["Subject"] = f"AsvaTech inquiry {inquiry['reference_code']}"
+    message["From"] = settings.smtp_from_email
+    message["To"] = COMPANY_INFO["email"]
+    message.set_content(
+        f"Reference: {inquiry['reference_code']}\n"
+        f"Name: {inquiry['name']}\nEmail: {inquiry['email']}\nPhone: {inquiry['phone']}\n"
+        f"Service: {inquiry['service_category']}\nBudget: {inquiry['budget_range']}\n\n{inquiry['brief']}"
+    )
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
+        smtp.starttls()
+        if settings.smtp_username:
+            smtp.login(settings.smtp_username, settings.smtp_password)
+        smtp.send_message(message)
+
+
+def _dispatch_whatsapp(inquiry: dict) -> None:
+    if not all((settings.twilio_account_sid, settings.twilio_auth_token, settings.twilio_whatsapp_from)):
+        raise RuntimeError("WhatsApp delivery is not configured (Twilio WhatsApp settings are required).")
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.twilio_account_sid}/Messages.json"
+    response = httpx.post(
+        url,
+        auth=(settings.twilio_account_sid, settings.twilio_auth_token),
+        data={
+            "From": settings.twilio_whatsapp_from,
+            "To": f"whatsapp:{inquiry['phone']}",
+            "Body": f"New AsvaTech inquiry {inquiry['reference_code']}: {inquiry['name']} · {inquiry['service_category']} · {inquiry['email']}",
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+
+
+def dispatch_inquiry_notifications(inquiry_id: int) -> None:
+    inquiry = _inquiry_by_id(inquiry_id)
+    if inquiry is None:
+        return
+    dispatchers = {"email": _dispatch_email, "whatsapp": _dispatch_whatsapp}
+    for channel, dispatcher in dispatchers.items():
+        delivery = inquiry["notifications"][channel]
+        try:
+            dispatcher(inquiry)
+            delivery.update({"status": "sent", "error_message": None})
+        except Exception as exc:
+            delivery.update({"status": "failed", "error_message": str(exc)[:500]})
+            logger.exception("inquiry_notification_failed", extra={"event": "inquiry_notification_failed", "channel": channel, "inquiry_id": inquiry_id})
+        delivery["updated_at"] = datetime.now(timezone.utc).isoformat()
+        inquiry["updated_at"] = delivery["updated_at"]
+        save_stores()
+
+
+@router.post("/inquiries", status_code=status.HTTP_201_CREATED)
+def create_inquiry(
+    payload: InquiryCreate,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    payload_dict = payload.model_dump(mode="json")
+    payload_dict.update({
+        "description": payload.brief,
+        "project_type": payload.service_category,
+        "budget": payload.budget_range,
+        "whatsapp": payload.phone,
+    })
+    payload_hash = hashlib.sha256(json.dumps(payload_dict, sort_keys=True).encode()).hexdigest()
+    if idempotency_key is not None:
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key or len(idempotency_key) > 128:
+            raise HTTPException(status_code=422, detail="Idempotency-Key must contain 1 to 128 characters")
+        previous = IDEMPOTENCY_STORE.get(idempotency_key)
+        if previous:
+            if previous["payload_hash"] != payload_hash:
+                raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different inquiry")
+            existing = _inquiry_by_id(previous["inquiry_id"])
+            if existing is not None:
+                response.status_code = status.HTTP_200_OK
+                return existing
+
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(client_ip)
+    reference_codes = {item["reference_code"] for item in INQUIRIES_STORE}
+    reference_code = f"ASVA-{token_hex(2).upper()}"
+    while reference_code in reference_codes:
+        reference_code = f"ASVA-{token_hex(2).upper()}"
+    now = datetime.now(timezone.utc).isoformat()
+    inquiry = {
+        "id": store.NEXT_INQUIRY_ID,
+        "reference_code": reference_code,
+        **payload_dict,
+        "status": "new",
+        "project_id": None,
+        "created_at": now,
+        "updated_at": now,
+        "notifications": {
+            "email": {"status": "queued", "error_message": None, "updated_at": now},
+            "whatsapp": {"status": "queued", "error_message": None, "updated_at": now},
+        },
+    }
+    INQUIRIES_STORE.append(inquiry)
+    store.NEXT_INQUIRY_ID += 1
+    if idempotency_key:
+        IDEMPOTENCY_STORE[idempotency_key] = {"inquiry_id": inquiry["id"], "payload_hash": payload_hash}
+    save_stores()
+    background_tasks.add_task(dispatch_inquiry_notifications, inquiry["id"])
+    return inquiry

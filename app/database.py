@@ -1,0 +1,57 @@
+from threading import RLock
+
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
+
+from app.config import settings
+
+metadata = MetaData()
+app_state = Table(
+    "app_state",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("payload", Text, nullable=False),
+)
+audit_logs = Table(
+    "audit_logs",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("actor_founder", String(320), nullable=False),
+    Column("action", String(80), nullable=False),
+    Column("entity_type", String(80), nullable=False),
+    Column("entity_id", String(120), nullable=False),
+    Column("timestamp", String(40), nullable=False),
+    Column("details", Text, nullable=False),
+)
+
+_engines: dict[str, Engine] = {}
+_engine_lock = RLock()
+
+
+def get_engine() -> Engine:
+    url = settings.database_url
+    with _engine_lock:
+        engine = _engines.get(url)
+        if engine is None:
+            normalized_url = url
+            if url.startswith("postgres://"):
+                normalized_url = "postgresql+psycopg://" + url.removeprefix("postgres://")
+            elif url.startswith("postgresql://"):
+                normalized_url = "postgresql+psycopg://" + url.removeprefix("postgresql://")
+            is_memory_sqlite = normalized_url in {"sqlite://", "sqlite:///:memory:"}
+            connect_args = {"check_same_thread": False} if normalized_url.startswith("sqlite") else {}
+            engine_options = {"pool_pre_ping": True, "connect_args": connect_args}
+            if is_memory_sqlite:
+                engine_options["poolclass"] = StaticPool
+            engine = create_engine(normalized_url, **engine_options)
+            metadata.create_all(engine)
+            _engines[url] = engine
+        return engine
+
+
+def dispose_engine(url: str) -> None:
+    with _engine_lock:
+        engine = _engines.pop(url, None)
+        if engine is not None:
+            engine.dispose()

@@ -1,0 +1,329 @@
+from datetime import date, datetime, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from pydantic import BaseModel, EmailStr, Field
+
+from app import store
+from app.routers.auth import require_founder
+from app.seed_real import FOUNDER_EMAILS
+from app.store import (
+    INQUIRIES_STORE,
+    PROJECTS_STORE,
+    PROJECT_PAYMENTS_STORE,
+    TEAM_STORE,
+    get_audit_logs,
+    record_audit,
+    save_stores,
+)
+from app.validation import CleanStr
+
+router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
+
+
+class InquiryStatusUpdate(BaseModel):
+    status: CleanStr = Field(pattern="^(approved|contacted|accepted|cancelled)$")
+    owner_founder: EmailStr | None = None
+    start_date: date | None = None
+    target_end_date: date | None = None
+
+
+class AdminProjectCreate(BaseModel):
+    name: CleanStr = Field(min_length=2, max_length=160)
+    owner_founder: EmailStr
+    status: CleanStr = Field(default="beginning", pattern="^beginning$")
+    agreed_amount: float = Field(default=0, ge=0)
+    start_date: date | None = None
+    target_end_date: date | None = None
+
+
+class AdminProjectUpdate(BaseModel):
+    name: CleanStr | None = Field(default=None, min_length=2, max_length=160)
+    owner_founder: EmailStr | None = None
+    status: CleanStr | None = Field(default=None, pattern="^(beginning|in_progress|completed)$")
+    agreed_amount: float | None = Field(default=None, ge=0)
+    start_date: date | None = None
+    target_end_date: date | None = None
+
+
+class ProjectPaymentCreate(BaseModel):
+    amount: float = Field(gt=0)
+    payment_date: date
+    mode: CleanStr = Field(min_length=2, max_length=40)
+    note: CleanStr = Field(default="", max_length=500)
+
+
+class TeamCreate(BaseModel):
+    name: CleanStr = Field(min_length=2, max_length=120)
+    founder_role: CleanStr = Field(min_length=2, max_length=120)
+    responsibilities: list[CleanStr] = Field(default_factory=list)
+    role: CleanStr = Field(min_length=2, max_length=160)
+    email: EmailStr
+    linkedin: CleanStr = ""
+    github: CleanStr = ""
+    portfolio: CleanStr = ""
+    skills: list[CleanStr] = Field(default_factory=list)
+
+
+class TeamUpdate(BaseModel):
+    name: CleanStr | None = Field(default=None, min_length=2, max_length=120)
+    founder_role: CleanStr | None = Field(default=None, min_length=2, max_length=120)
+    responsibilities: list[CleanStr] | None = None
+    role: CleanStr | None = Field(default=None, min_length=2, max_length=160)
+    email: EmailStr | None = None
+    linkedin: CleanStr | None = None
+    github: CleanStr | None = None
+    portfolio: CleanStr | None = None
+    skills: list[CleanStr] | None = None
+
+
+def _validate_owner(email: str) -> str:
+    normalized = email.lower()
+    if normalized not in FOUNDER_EMAILS:
+        raise HTTPException(status_code=422, detail="Project owner must be an AsvaTech founder")
+    return normalized
+
+
+def _project(project_id: int) -> dict:
+    project = next((item for item in PROJECTS_STORE if item["id"] == project_id), None)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+def _audit(actor: dict, action: str, entity_type: str, entity_id: int | str, details: dict | None = None) -> None:
+    record_audit(actor["email"], action, entity_type, entity_id, details)
+
+
+@router.get("/audit-logs")
+def list_audit_logs(actor: dict = Depends(require_founder)):
+    return get_audit_logs()
+
+
+@router.get("/inquiries")
+def list_inquiries(actor: dict = Depends(require_founder)):
+    return INQUIRIES_STORE
+
+
+@router.patch("/inquiries/{inquiry_id}/status")
+def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dict = Depends(require_founder)):
+    inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
+    if inquiry is None:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    allowed = {
+        "new": {"approved", "cancelled"},
+        "approved": {"contacted", "cancelled"},
+        "contacted": {"accepted", "cancelled"},
+        "accepted": set(),
+        "cancelled": set(),
+    }
+    next_status = payload.status
+    if next_status not in allowed.get(inquiry["status"], set()):
+        raise HTTPException(status_code=409, detail=f"Invalid inquiry transition: {inquiry['status']} -> {next_status}")
+
+    now = datetime.now(timezone.utc).isoformat()
+    old_status = inquiry["status"]
+    inquiry["status"] = next_status
+    inquiry["updated_at"] = now
+    if next_status == "accepted":
+        owner = _validate_owner(str(payload.owner_founder or actor["email"]))
+        project = {
+            "id": store.NEXT_PROJECT_ID,
+            "name": inquiry["service_category"],
+            "inquiry_id": inquiry_id,
+            "inquiry_reference": inquiry["reference_code"],
+            "client_name": inquiry["name"],
+            "client_email": inquiry["email"],
+            "owner_founder": owner,
+            "status": "beginning",
+            "progress": 0,
+            "agreed_amount": 0.0,
+            "received_amount": 0.0,
+            "pending_amount": 0.0,
+            "accepted_at": now,
+            "start_date": payload.start_date.isoformat() if payload.start_date else None,
+            "target_end_date": payload.target_end_date.isoformat() if payload.target_end_date else None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        PROJECTS_STORE.append(project)
+        inquiry["accepted_at"] = now
+        inquiry["project_id"] = project["id"]
+        store.NEXT_PROJECT_ID += 1
+        save_stores()
+        _audit(actor, "inquiry.accepted_project_created", "project", project["id"], {"inquiry_id": inquiry_id})
+    save_stores()
+    _audit(actor, f"inquiry.{next_status}", "inquiry", inquiry_id, {"from": old_status, "to": next_status})
+    return inquiry
+
+
+@router.post("/inquiries/{inquiry_id}/retry-notifications", status_code=status.HTTP_202_ACCEPTED)
+def retry_inquiry_notifications(
+    inquiry_id: int,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
+    inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
+    if inquiry is None:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    now = datetime.now(timezone.utc).isoformat()
+    for delivery in inquiry["notifications"].values():
+        delivery.update({"status": "queued", "error_message": None, "updated_at": now})
+    inquiry["updated_at"] = now
+    save_stores()
+    _audit(actor, "inquiry.notifications_retried", "inquiry", inquiry_id)
+    from app.routers.inquiries import dispatch_inquiry_notifications
+    background_tasks.add_task(dispatch_inquiry_notifications, inquiry_id)
+    return {"inquiry_id": inquiry_id, "status": "queued", "message": "Notification retry queued."}
+
+
+@router.get("/projects")
+def list_projects(actor: dict = Depends(require_founder)):
+    return PROJECTS_STORE
+
+
+@router.post("/projects", status_code=status.HTTP_201_CREATED)
+def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
+    now = datetime.now(timezone.utc).isoformat()
+    project_data = payload.model_dump(mode="json")
+    project_data["owner_founder"] = _validate_owner(str(project_data["owner_founder"]))
+    project = {
+        "id": store.NEXT_PROJECT_ID,
+        **project_data,
+        "progress": 0,
+        "received_amount": 0.0,
+        "pending_amount": payload.agreed_amount,
+        "accepted_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    PROJECTS_STORE.append(project)
+    store.NEXT_PROJECT_ID += 1
+    save_stores()
+    _audit(actor, "project.created", "project", project["id"], {"name": project["name"]})
+    return project
+
+
+@router.get("/projects/{project_id}")
+def get_project(project_id: int, actor: dict = Depends(require_founder)):
+    project = _project(project_id)
+    return {**project, "payments": [p for p in PROJECT_PAYMENTS_STORE if p["project_id"] == project_id]}
+
+
+@router.patch("/projects/{project_id}")
+def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = Depends(require_founder)):
+    project = _project(project_id)
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    if changes.get("owner_founder"):
+        changes["owner_founder"] = _validate_owner(str(changes["owner_founder"]))
+    if "status" in changes:
+        valid = {"beginning": {"in_progress"}, "in_progress": {"completed"}, "completed": set()}
+        if changes["status"] != project["status"] and changes["status"] not in valid.get(project["status"], set()):
+            raise HTTPException(status_code=409, detail=f"Invalid project transition: {project['status']} -> {changes['status']}")
+    old = {key: project.get(key) for key in changes}
+    project.update(changes)
+    project["updated_at"] = datetime.now(timezone.utc).isoformat()
+    project["pending_amount"] = max(float(project.get("agreed_amount", 0)) - float(project.get("received_amount", 0)), 0)
+    save_stores()
+    _audit(actor, "project.updated", "project", project_id, {"before": old, "after": changes})
+    return project
+
+
+@router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project(project_id: int, actor: dict = Depends(require_founder)):
+    project = _project(project_id)
+    if any(payment["project_id"] == project_id for payment in PROJECT_PAYMENTS_STORE):
+        raise HTTPException(status_code=409, detail="Projects with ledger payments cannot be deleted")
+    PROJECTS_STORE.remove(project)
+    save_stores()
+    _audit(actor, "project.deleted", "project", project_id, {"name": project["name"]})
+
+
+@router.post("/projects/{project_id}/payments", status_code=status.HTTP_201_CREATED)
+def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: dict = Depends(require_founder)):
+    project = _project(project_id)
+    payment = {
+        "id": store.NEXT_PAYMENT_ID,
+        "project_id": project_id,
+        **payload.model_dump(mode="json"),
+        "recorded_by": actor["email"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    PROJECT_PAYMENTS_STORE.append(payment)
+    project["received_amount"] = float(project.get("received_amount", 0)) + payload.amount
+    project["pending_amount"] = max(float(project.get("agreed_amount", 0)) - project["received_amount"], 0)
+    project["updated_at"] = payment["created_at"]
+    store.NEXT_PAYMENT_ID += 1
+    save_stores()
+    _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {"project_id": project_id, "amount": payload.amount})
+    return {**payment, "project_financials": {key: project[key] for key in ("agreed_amount", "received_amount", "pending_amount")}}
+
+
+@router.get("/projects/{project_id}/payments")
+def list_project_payments(project_id: int, actor: dict = Depends(require_founder)):
+    _project(project_id)
+    return [payment for payment in PROJECT_PAYMENTS_STORE if payment["project_id"] == project_id]
+
+
+@router.get("/team")
+def list_team(actor: dict = Depends(require_founder)):
+    return TEAM_STORE
+
+
+@router.get("/team/{member_id}")
+def get_team_member(member_id: int, actor: dict = Depends(require_founder)):
+    member = next((item for item in TEAM_STORE if item["id"] == member_id), None)
+    if member is None:
+        raise HTTPException(status_code=404, detail="Team member not found")
+    return member
+
+
+@router.post("/team", status_code=status.HTTP_201_CREATED)
+def create_team_member(payload: TeamCreate, actor: dict = Depends(require_founder)):
+    member = {"id": store.NEXT_TEAM_ID, **payload.model_dump(mode="json")}
+    TEAM_STORE.append(member)
+    store.NEXT_TEAM_ID += 1
+    save_stores()
+    _audit(actor, "team_member.created", "team_member", member["id"], {"email": member["email"]})
+    return member
+
+
+@router.patch("/team/{member_id}")
+def update_team_member(member_id: int, payload: TeamUpdate, actor: dict = Depends(require_founder)):
+    member = next((item for item in TEAM_STORE if item["id"] == member_id), None)
+    if member is None:
+        raise HTTPException(status_code=404, detail="Team member not found")
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    before = {key: member.get(key) for key in changes}
+    member.update(changes)
+    save_stores()
+    _audit(actor, "team_member.updated", "team_member", member_id, {"before": before, "after": changes})
+    return member
+
+
+@router.delete("/team/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_team_member(member_id: int, actor: dict = Depends(require_founder)):
+    member = next((item for item in TEAM_STORE if item["id"] == member_id), None)
+    if member is None:
+        raise HTTPException(status_code=404, detail="Team member not found")
+    TEAM_STORE.remove(member)
+    save_stores()
+    _audit(actor, "team_member.deleted", "team_member", member_id, {"email": member["email"]})
+
+
+@router.get("/dashboard/summary")
+def dashboard_summary(actor: dict = Depends(require_founder)):
+    return {
+        "inquiries_total": len(INQUIRIES_STORE),
+        "inquiries_by_status": {
+            state: sum(inquiry["status"] == state for inquiry in INQUIRIES_STORE)
+            for state in ("new", "approved", "contacted", "accepted", "cancelled")
+        },
+        "projects_total": len(PROJECTS_STORE),
+        "projects_by_status": {
+            state: sum(project["status"] == state for project in PROJECTS_STORE)
+            for state in ("beginning", "in_progress", "completed")
+        },
+        "agreed_amount": sum(float(project.get("agreed_amount", 0)) for project in PROJECTS_STORE),
+        "received_amount": sum(float(project.get("received_amount", 0)) for project in PROJECTS_STORE),
+        "pending_amount": sum(float(project.get("pending_amount", 0)) for project in PROJECTS_STORE),
+    }
