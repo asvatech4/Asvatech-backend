@@ -3,6 +3,8 @@ import threading
 from datetime import datetime
 
 from sqlalchemy import insert, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.database import app_state, audit_logs, get_engine
 from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE, SEEDED_FOUNDER_PASSWORD
@@ -58,11 +60,20 @@ def save_stores() -> None:
         payload = json.dumps(_state_payload(), default=_json_default, separators=(",", ":"))
         engine = get_engine()
         with engine.begin() as connection:
-            exists = connection.execute(select(app_state.c.id).where(app_state.c.id == 1)).first()
-            if exists:
-                connection.execute(update(app_state).where(app_state.c.id == 1).values(payload=payload))
+            if engine.dialect.name == "sqlite":
+                statement = sqlite_insert(app_state).values(id=1, payload=payload)
+                statement = statement.on_conflict_do_update(index_elements=[app_state.c.id], set_={"payload": payload})
+                connection.execute(statement)
+            elif engine.dialect.name == "postgresql":
+                statement = postgres_insert(app_state).values(id=1, payload=payload)
+                statement = statement.on_conflict_do_update(index_elements=[app_state.c.id], set_={"payload": payload})
+                connection.execute(statement)
             else:
-                connection.execute(insert(app_state).values(id=1, payload=payload))
+                exists = connection.execute(select(app_state.c.id).where(app_state.c.id == 1)).first()
+                if exists:
+                    connection.execute(update(app_state).where(app_state.c.id == 1).values(payload=payload))
+                else:
+                    connection.execute(insert(app_state).values(id=1, payload=payload))
 
 
 def reload_stores() -> bool:

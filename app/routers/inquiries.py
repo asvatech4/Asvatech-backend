@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import re
 import smtplib
 import threading
 import time
@@ -11,17 +12,18 @@ from secrets import token_hex
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response, status
-from pydantic import AliasChoices, BaseModel, EmailStr, Field
+from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator
 
 from app.config import settings
 from app.seed_real import COMPANY_INFO
-from app.store import IDEMPOTENCY_STORE, INQUIRIES_STORE, NEXT_INQUIRY_ID, save_stores
+from app.store import IDEMPOTENCY_STORE, INQUIRIES_STORE, save_stores
 from app import store
 from app.validation import CleanStr
 
 router = APIRouter(prefix="/api", tags=["Client Inquiries"])
 logger = logging.getLogger(__name__)
 _rate_lock = threading.Lock()
+_inquiry_write_lock = threading.RLock()
 _request_times: dict[str, deque[float]] = defaultdict(deque)
 _RATE_WINDOW_SECONDS = 60
 
@@ -45,10 +47,10 @@ class InquiryCreate(BaseModel):
         max_length=60,
         validation_alias=AliasChoices("budget_range", "budget"),
     )
-    brief: CleanStr = Field(
+    brief: CleanStr | None = Field(
         default="",
         max_length=4000,
-        validation_alias=AliasChoices("brief", "description", "project_description"),
+        validation_alias=AliasChoices("brief", "description", "project_description", "message"),
     )
     timeline: CleanStr | None = Field(
         default=None,
@@ -56,6 +58,20 @@ class InquiryCreate(BaseModel):
         max_length=120,
         validation_alias=AliasChoices("timeline", "preferred_timeline"),
     )
+
+    @field_validator("phone")
+    @classmethod
+    def normalize_whatsapp_number(cls, value: str) -> str:
+        if not re.fullmatch(r"\+?[0-9\s().-]+", value):
+            raise ValueError("Enter a valid WhatsApp phone number")
+        digits = re.sub(r"\D", "", value)
+        if len(digits) == 10 and digits[0] in "6789":
+            return f"+91 {digits}"
+        if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
+            return f"+91 {digits[2:]}"
+        if value.startswith("+") and 8 <= len(digits) <= 15:
+            return value
+        raise ValueError("Enter a valid WhatsApp phone number")
 
 
 def reset_inquiry_rate_limiter() -> None:
@@ -153,49 +169,58 @@ def create_inquiry(
 ):
     payload_dict = payload.model_dump(mode="json")
     payload_dict.update({
+        "full_name": payload.name,
+        "work_email": str(payload.email),
+        "whatsapp_number": payload.phone,
         "description": payload.brief,
+        "project_description": payload.brief,
+        "message": payload.brief,
         "project_type": payload.service_category,
         "budget": payload.budget_range,
         "whatsapp": payload.phone,
+        "preferred_timeline": payload.timeline,
     })
     payload_hash = hashlib.sha256(json.dumps(payload_dict, sort_keys=True).encode()).hexdigest()
-    if idempotency_key is not None:
-        idempotency_key = idempotency_key.strip()
-        if not idempotency_key or len(idempotency_key) > 128:
-            raise HTTPException(status_code=422, detail="Idempotency-Key must contain 1 to 128 characters")
-        previous = IDEMPOTENCY_STORE.get(idempotency_key)
-        if previous:
-            if previous["payload_hash"] != payload_hash:
-                raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different inquiry")
-            existing = _inquiry_by_id(previous["inquiry_id"])
-            if existing is not None:
-                response.status_code = status.HTTP_200_OK
-                return existing
+    with _inquiry_write_lock:
+        if idempotency_key is not None:
+            idempotency_key = idempotency_key.strip()
+            if not idempotency_key or len(idempotency_key) > 128:
+                raise HTTPException(status_code=422, detail="Idempotency-Key must contain 1 to 128 characters")
+            previous = IDEMPOTENCY_STORE.get(idempotency_key)
+            if previous:
+                if previous["payload_hash"] != payload_hash:
+                    raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different inquiry")
+                existing = _inquiry_by_id(previous["inquiry_id"])
+                if existing is not None:
+                    response.status_code = status.HTTP_200_OK
+                    return existing
 
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
-    reference_codes = {item["reference_code"] for item in INQUIRIES_STORE}
-    reference_code = f"ASVA-{token_hex(2).upper()}"
-    while reference_code in reference_codes:
+        client_ip = request.client.host if request.client else "unknown"
+        _check_rate_limit(client_ip)
+        reference_codes = {item["reference_code"] for item in INQUIRIES_STORE}
+        reference_codes.update(str(item.get("reference_code", "")) for item in store.PROPOSALS_STORE)
         reference_code = f"ASVA-{token_hex(2).upper()}"
-    now = datetime.now(timezone.utc).isoformat()
-    inquiry = {
-        "id": store.NEXT_INQUIRY_ID,
-        "reference_code": reference_code,
-        **payload_dict,
-        "status": "new",
-        "project_id": None,
-        "created_at": now,
-        "updated_at": now,
-        "notifications": {
-            "email": {"status": "queued", "error_message": None, "updated_at": now},
-            "whatsapp": {"status": "queued", "error_message": None, "updated_at": now},
-        },
-    }
-    INQUIRIES_STORE.append(inquiry)
-    store.NEXT_INQUIRY_ID += 1
-    if idempotency_key:
-        IDEMPOTENCY_STORE[idempotency_key] = {"inquiry_id": inquiry["id"], "payload_hash": payload_hash}
-    save_stores()
+        while reference_code in reference_codes:
+            reference_code = f"ASVA-{token_hex(2).upper()}"
+        now = datetime.now(timezone.utc).isoformat()
+        inquiry = {
+            "id": store.NEXT_INQUIRY_ID,
+            "reference_code": reference_code,
+            **payload_dict,
+            "status": "new",
+            "project_id": None,
+            "created_at": now,
+            "updated_at": now,
+            "notifications": {
+                "email": {"status": "queued", "error_message": None, "updated_at": now},
+                "whatsapp": {"status": "queued", "error_message": None, "updated_at": now},
+            },
+        }
+        INQUIRIES_STORE.append(inquiry)
+        store.NEXT_INQUIRY_ID += 1
+        if idempotency_key:
+            IDEMPOTENCY_STORE[idempotency_key] = {"inquiry_id": inquiry["id"], "payload_hash": payload_hash}
+        # Commit the inquiry and idempotency record before background delivery begins.
+        save_stores()
     background_tasks.add_task(dispatch_inquiry_notifications, inquiry["id"])
     return inquiry

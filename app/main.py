@@ -17,6 +17,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
 app.include_router(auth.router)
+app.include_router(auth.legacy_router)
 app.include_router(inquiries.router)
 app.include_router(admin.router)
 app.include_router(workspace.router)
@@ -52,10 +53,12 @@ required_origins = [
     "https://www.asvatech.in",
     "https://abhay-portfolio-wine.vercel.app",
 ]
-origins = list(dict.fromkeys([*(o.strip() for o in settings.cors_origins.split(",") if o.strip()), *required_origins]))
+configured_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+origins = list(dict.fromkeys([*configured_origins, *required_origins]))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=r"https://([a-zA-Z0-9-]+\.)*vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

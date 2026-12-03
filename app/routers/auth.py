@@ -18,6 +18,7 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+legacy_router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
 
 
@@ -270,13 +271,17 @@ def reset_password(req: ResetPasswordRequest):
 
 
 @router.post("/login")
+@legacy_router.post("/login")
 def login(req: LoginRequest):
     email = req.email.strip().lower()
     user = USERS_STORE.get(email)
-    if email not in FOUNDER_EMAILS or (user is not None and user.get("account_type") != "founder"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Login is restricted to AsvaTech founders")
     logger.info("auth_login_attempt", extra={"event": "auth_login_attempt", "founder": True})
-    if not user or not verify_password(req.password, user["password_hash"]):
+    if (
+        email not in FOUNDER_EMAILS
+        or not user
+        or user.get("account_type") != "founder"
+        or not verify_password(req.password, user.get("password_hash"))
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     if not user.get("is_verified", True):
         otp = _create_otp(email, "register")

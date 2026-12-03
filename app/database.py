@@ -1,6 +1,7 @@
 from threading import RLock
+from pathlib import Path
 
-from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine, make_url
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
@@ -39,12 +40,20 @@ def get_engine() -> Engine:
                 normalized_url = "postgresql+psycopg://" + url.removeprefix("postgres://")
             elif url.startswith("postgresql://"):
                 normalized_url = "postgresql+psycopg://" + url.removeprefix("postgresql://")
+            parsed_url = make_url(normalized_url)
+            if (
+                parsed_url.get_backend_name() == "sqlite"
+                and parsed_url.database not in (None, "", ":memory:")
+                and not parsed_url.database.startswith("file:")
+            ):
+                Path(parsed_url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
             is_memory_sqlite = normalized_url in {"sqlite://", "sqlite:///:memory:"}
             connect_args = {"check_same_thread": False} if normalized_url.startswith("sqlite") else {}
             engine_options = {"pool_pre_ping": True, "connect_args": connect_args}
             if is_memory_sqlite:
                 engine_options["poolclass"] = StaticPool
             engine = create_engine(normalized_url, **engine_options)
+            # SQLAlchemy Core metadata is the schema source for this snapshot store.
             metadata.create_all(engine)
             _engines[url] = engine
         return engine

@@ -124,6 +124,7 @@ def test_live_frontend_cors_and_options_preflight(client):
     for origin in (
         "https://asva-tech-site.vercel.app",
         "https://asva-tech-site.netlify.app",
+        "https://asva-tech-site-git-preview.vercel.app",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ):
@@ -227,11 +228,13 @@ def test_founder_login_and_me(client):
         "vedant.asvatech@gmail.com",
     )
     for founder_email in founder_emails:
+        login_path = "/auth/login" if founder_email == "abhayp.asvatech@gmail.com" else "/api/auth/login"
         founder_login = client.post(
-            "/api/auth/login",
+            login_path,
             json={"email": founder_email, "password": "Mission#2030"},
         )
         assert founder_login.status_code == 200
+        assert len(founder_login.json()["access_token"].split(".")) == 3
         assert founder_login.json()["account_type"] == "founder"
         assert decode_access_token(founder_login.json()["access_token"])["account_type"] == "founder"
         founder_me = client.get(
@@ -380,7 +383,7 @@ def test_register_verify_reset_password(client):
     assert client.post(
         "/api/auth/login",
         json={"email": "test@example.com", "password": "SecurePass123"},
-    ).status_code == 403
+    ).status_code == 401
 
 
 def test_dev_otp_can_be_disabled(client, monkeypatch):
@@ -766,6 +769,70 @@ def test_inquiry_accepts_live_frontend_field_names(client, monkeypatch):
     assert inquiry["project_type"] == "Web application"
     assert inquiry["timeline"] == "8 weeks"
     assert inquiry["description"].startswith("Build a secure customer portal")
+
+
+def test_inquiry_optional_description_phone_formats_and_admin_persistence(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "_dispatch_email", lambda inquiry: None)
+    monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
+    minimal = client.post(
+        "/api/inquiries",
+        json={
+            "full_name": "Minimal Inquiry",
+            "email": "minimal@example.com",
+            "whatsapp": "7030257682",
+            "project_type": "Consultation",
+            "preferred_timeline": None,
+            "project_description": None,
+        },
+    )
+    assert minimal.status_code == 201
+    minimal_record = minimal.json()
+    assert minimal_record["phone"] == "+91 7030257682"
+    assert minimal_record["brief"] is None
+    assert __import__("re").fullmatch(r"ASVA-[A-F0-9]{4}", minimal_record["reference_code"])
+
+    complete = client.post(
+        "/api/inquiries",
+        json={
+            "full_name": "Complete Inquiry",
+            "email": "complete@example.com",
+            "whatsapp": "+91 9876543210",
+            "project_type": "Web Platform",
+            "preferred_timeline": "6 weeks",
+            "description": "Build a customer portal with secure project tracking.",
+        },
+    )
+    assert complete.status_code == 201
+    complete_record = complete.json()
+    assert complete_record["phone"] == "+91 9876543210"
+    assert complete_record["timeline"] == "6 weeks"
+
+    assert store.reload_stores() is True
+    headers = _founder_headers(client)
+    admin_inquiries = client.get("/api/admin/inquiries", headers=headers)
+    assert admin_inquiries.status_code == 200
+    persisted = {item["id"]: item for item in admin_inquiries.json()}
+    assert persisted[minimal_record["id"]]["reference_code"] == minimal_record["reference_code"]
+    assert persisted[minimal_record["id"]]["email"] == "minimal@example.com"
+    assert persisted[minimal_record["id"]]["phone"] == "+91 7030257682"
+    assert persisted[complete_record["id"]]["description"] == "Build a customer portal with secure project tracking."
+    summary = client.get("/api/admin/overview", headers=headers)
+    assert summary.status_code == 200
+    assert summary.json()["inquiries_total"] == len(admin_inquiries.json())
+
+
+def test_invalid_founder_login_returns_401_without_hash_error(client):
+    USERS_STORE[FOUNDER_EMAILS[0]]["password_hash"] = None
+    invalid_password = client.post(
+        "/api/auth/login",
+        json={"email": FOUNDER_EMAILS[0], "password": "Mission#2030"},
+    )
+    unknown_email = client.post(
+        "/api/auth/login",
+        json={"email": "unknown@example.com", "password": "Mission#2030"},
+    )
+    assert invalid_password.status_code == 401
+    assert unknown_email.status_code == 401
 
 
 def test_inquiry_and_proposal_allow_short_or_empty_descriptions(client, monkeypatch):
