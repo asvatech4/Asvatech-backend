@@ -1,7 +1,7 @@
 ﻿from fastapi import APIRouter, Header, HTTPException, status
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, EmailStr, Field
 from app.seed_real import (
     COMPANY_INFO,
     FOUNDER_EMAILS,
@@ -18,7 +18,8 @@ router = APIRouter(prefix="/api", tags=["Workspace & Team"])
 
 class ProjectCreate(BaseModel):
     name: CleanStr = Field(..., min_length=2, max_length=160)
-    owner: CleanStr = Field(..., min_length=2, max_length=120)
+    owner: CleanStr | None = Field(default=None, min_length=2, max_length=120)
+    owner_founder: EmailStr | None = Field(default=None, validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"))
     progress: int = Field(default=10, ge=0, le=100)
 
 class ProjectProgressUpdate(BaseModel):
@@ -127,13 +128,30 @@ def list_workspace_projects(authorization: str | None = Header(default=None)):
 @router.post("/workspace/projects", status_code=status.HTTP_201_CREATED)
 def create_workspace_project(payload: ProjectCreate, authorization: str | None = Header(default=None)):
     founder = _require_founder(authorization)
-    new_id = max([p["id"] for p in PROJECTS_STORE], default=0) + 1
+    existing_ids = []
+    for project in PROJECTS_STORE if isinstance(PROJECTS_STORE, list) else []:
+        try:
+            existing_ids.append(int(project.get("id", 0)))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    new_id = max(existing_ids, default=0) + 1
     now = datetime.now(timezone.utc).isoformat()
-    owner_founder = next((member["email"] for member in TEAM_STORE if member["name"] == payload.owner.strip()), founder["email"])
+    selected_owner = str(payload.owner_founder or payload.owner or founder["email"]).strip().lower()
+    selected_member = next(
+        (
+            member
+            for member in REAL_TEAM
+            if selected_owner in {member["email"].lower(), member["name"].strip().lower()}
+        ),
+        None,
+    )
+    if selected_member is None:
+        raise HTTPException(status_code=422, detail="Project owner must be selected from the AsvaTech founders")
+    owner_founder = selected_member["email"].lower()
     item = {
         "id": new_id,
         "name": payload.name.strip(),
-        "owner": payload.owner.strip(),
+        "owner": selected_member["name"],
         "owner_founder": owner_founder,
         "progress": payload.progress,
         "status": "beginning",

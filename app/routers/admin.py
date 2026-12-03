@@ -1,11 +1,12 @@
 from datetime import date, datetime, timezone
+from math import isfinite
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field
 
 from app import store
 from app.routers.auth import ProfileUpdateRequest, require_founder, update_me
-from app.seed_real import FOUNDER_EMAILS
+from app.seed_real import FOUNDER_EMAILS, REAL_TEAM
 from app.store import (
     INQUIRIES_STORE,
     PROJECTS_STORE,
@@ -22,7 +23,10 @@ router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
 class InquiryStatusUpdate(BaseModel):
     status: CleanStr = Field(pattern="^(approved|contacted|accepted|cancelled)$")
-    owner_founder: EmailStr | None = None
+    owner_founder: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+    )
     start_date: date | None = None
     target_end_date: date | None = None
 
@@ -39,14 +43,19 @@ class InquiryFollowUpCreate(BaseModel):
 
 
 class InquiryConvertRequest(BaseModel):
-    owner_founder: EmailStr | None = None
+    owner_founder: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+    )
     start_date: date | None = None
     target_end_date: date | None = None
 
 
 class AdminProjectCreate(BaseModel):
     name: CleanStr = Field(min_length=2, max_length=160)
-    owner_founder: EmailStr
+    owner_founder: EmailStr = Field(
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+    )
     status: CleanStr = Field(default="beginning", pattern="^beginning$")
     agreed_amount: float = Field(default=0, ge=0)
     start_date: date | None = None
@@ -55,7 +64,10 @@ class AdminProjectCreate(BaseModel):
 
 class AdminProjectUpdate(BaseModel):
     name: CleanStr | None = Field(default=None, min_length=2, max_length=160)
-    owner_founder: EmailStr | None = None
+    owner_founder: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+    )
     status: CleanStr | None = Field(default=None, pattern="^(beginning|in_progress|completed)$")
     agreed_amount: float | None = Field(default=None, ge=0)
     start_date: date | None = None
@@ -111,14 +123,169 @@ def _audit(actor: dict, action: str, entity_type: str, entity_id: int | str, det
     record_audit(actor["email"], action, entity_type, entity_id, details)
 
 
+def _records(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [_json_safe(item) for item in value if isinstance(item, dict)]
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _amount(value: object) -> float:
+    try:
+        amount = float(value)
+        return amount if isfinite(amount) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _inquiry_records(value: object) -> list[dict]:
+    records = []
+    for raw in _records(value):
+        item = raw
+        record_id = _safe_int(item.get("id"))
+        if record_id <= 0:
+            continue
+        name = _text(item.get("name")) or _text(item.get("full_name"))
+        email = _text(item.get("email")) or _text(item.get("work_email"))
+        phone = _text(item.get("phone")) or _text(item.get("whatsapp")) or _text(item.get("whatsapp_number"))
+        project_type = _text(item.get("service_category")) or _text(item.get("project_type"))
+        brief = item.get("brief", item.get("description", item.get("project_description", item.get("message", ""))))
+        status_value = item.get("status")
+        notifications = item.get("notifications")
+        notifications = notifications if isinstance(notifications, dict) else {}
+        clean_notifications = {}
+        for channel in ("email", "whatsapp"):
+            delivery = notifications.get(channel)
+            delivery = delivery if isinstance(delivery, dict) else {}
+            delivery_status = delivery.get("status")
+            clean_notifications[channel] = {
+                "status": delivery_status if isinstance(delivery_status, str) and delivery_status in {"queued", "sent", "failed"} else "queued",
+                "error_message": str(delivery["error_message"]) if delivery.get("error_message") else None,
+                "updated_at": _text(delivery.get("updated_at")),
+            }
+        records.append({
+            **item,
+            "id": record_id,
+            "reference_code": _text(item.get("reference_code")),
+            "name": name,
+            "full_name": name,
+            "email": email,
+            "work_email": email,
+            "phone": phone,
+            "whatsapp": phone,
+            "whatsapp_number": phone,
+            "service_category": project_type,
+            "project_type": project_type,
+            "brief": brief if isinstance(brief, (str, type(None))) else "",
+            "description": brief if isinstance(brief, (str, type(None))) else "",
+            "project_description": brief if isinstance(brief, (str, type(None))) else "",
+            "budget_range": _optional_text(item.get("budget_range", item.get("budget"))),
+            "budget": _optional_text(item.get("budget", item.get("budget_range"))),
+            "timeline": _optional_text(item.get("timeline", item.get("preferred_timeline"))),
+            "preferred_timeline": _optional_text(item.get("preferred_timeline", item.get("timeline"))),
+            "status": status_value if isinstance(status_value, str) and status_value in {"new", "approved", "contacted", "accepted", "cancelled"} else "new",
+            "created_at": _text(item.get("created_at")),
+            "updated_at": _text(item.get("updated_at")),
+            "notifications": clean_notifications,
+        })
+    return records
+
+
+def _project_records(value: object) -> list[dict]:
+    records = []
+    for item in _records(value):
+        record_id = _safe_int(item.get("id"))
+        if record_id <= 0:
+            continue
+        project_status = item.get("status")
+        project = {
+            **item,
+            "id": record_id,
+            "name": _text(item.get("name")),
+            "owner_founder": _text(item.get("owner_founder")),
+            "status": project_status if isinstance(project_status, str) and project_status in {"beginning", "in_progress", "completed"} else "beginning",
+            "progress": min(max(_safe_int(item.get("progress")), 0), 100),
+            "agreed_amount": _amount(item.get("agreed_amount")),
+            "received_amount": _amount(item.get("received_amount")),
+            "pending_amount": _amount(item.get("pending_amount")),
+            "created_at": _text(item.get("created_at")),
+            "updated_at": _text(item.get("updated_at")),
+        }
+        records.append(project)
+    return records
+
+
+def _audit_records(value: object) -> list[dict]:
+    events = []
+    for item in _records(value):
+        event_id = _safe_int(item.get("id"))
+        if event_id <= 0:
+            continue
+        details = item.get("details")
+        events.append({
+            **item,
+            "id": event_id,
+            "actor_founder": _text(item.get("actor_founder")),
+            "action": _text(item.get("action")),
+            "entity_type": _text(item.get("entity_type")),
+            "entity_id": _text(item.get("entity_id")),
+            "timestamp": _text(item.get("timestamp")),
+            "details": details if isinstance(details, dict) else {},
+        })
+    return events
+
+
 @router.get("/audit-logs")
 def list_audit_logs(actor: dict = Depends(require_founder)):
-    return get_audit_logs()
+    return _audit_records(get_audit_logs())
 
 
 @router.get("/inquiries")
 def list_inquiries(actor: dict = Depends(require_founder)):
-    return INQUIRIES_STORE
+    return _inquiry_records(INQUIRIES_STORE)
+
+
+@router.get("/founders")
+def list_founders(actor: dict = Depends(require_founder)):
+    return [
+        {
+            "name": founder.get("name") or "",
+            "full_name": founder.get("name") or "",
+            "email": str(founder.get("email") or "").lower(),
+            "founder_role": founder.get("founder_role") or "",
+            "role": founder.get("role") or "",
+        }
+        for founder in REAL_TEAM
+        if founder.get("name") and founder.get("email")
+    ]
 
 
 @router.patch("/inquiries/{inquiry_id}")
@@ -291,7 +458,7 @@ def convert_inquiry(
 
 @router.get("/projects")
 def list_projects(actor: dict = Depends(require_founder)):
-    return PROJECTS_STORE
+    return _project_records(PROJECTS_STORE)
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
@@ -426,20 +593,22 @@ def delete_team_member(member_id: int, actor: dict = Depends(require_founder)):
 @router.get("/overview")
 @router.get("/dashboard/summary")
 def dashboard_summary(actor: dict = Depends(require_founder)):
+    inquiries = _inquiry_records(INQUIRIES_STORE)
+    projects = _project_records(PROJECTS_STORE)
     return {
-        "inquiries_total": len(INQUIRIES_STORE),
+        "inquiries_total": len(inquiries),
         "inquiries_by_status": {
-            state: sum(inquiry["status"] == state for inquiry in INQUIRIES_STORE)
+            state: sum(inquiry.get("status") == state for inquiry in inquiries)
             for state in ("new", "approved", "contacted", "accepted", "cancelled")
         },
-        "projects_total": len(PROJECTS_STORE),
+        "projects_total": len(projects),
         "projects_by_status": {
-            state: sum(project["status"] == state for project in PROJECTS_STORE)
+            state: sum(project.get("status") == state for project in projects)
             for state in ("beginning", "in_progress", "completed")
         },
-        "agreed_amount": sum(float(project.get("agreed_amount", 0)) for project in PROJECTS_STORE),
-        "received_amount": sum(float(project.get("received_amount", 0)) for project in PROJECTS_STORE),
-        "pending_amount": sum(float(project.get("pending_amount", 0)) for project in PROJECTS_STORE),
+        "agreed_amount": sum(_amount(project.get("agreed_amount")) for project in projects),
+        "received_amount": sum(_amount(project.get("received_amount")) for project in projects),
+        "pending_amount": sum(_amount(project.get("pending_amount")) for project in projects),
     }
 
 

@@ -1,4 +1,5 @@
 import json
+import math
 import threading
 from datetime import datetime
 
@@ -36,6 +37,42 @@ def _json_default(value: object) -> str:
     raise TypeError(f"Unsupported persistent value: {type(value).__name__}")
 
 
+def _json_safe(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0.0
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _record_list(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _next_record_id(value: object, records: list[dict]) -> int:
+    try:
+        requested = max(int(value), 1)
+    except (TypeError, ValueError):
+        requested = 1
+    greatest_existing = 0
+    for record in records:
+        try:
+            greatest_existing = max(greatest_existing, int(record.get("id", 0)))
+        except (TypeError, ValueError):
+            continue
+    return max(requested, greatest_existing + 1)
+
+
 def _state_payload() -> dict:
     return {
         "users": USERS_STORE,
@@ -57,7 +94,12 @@ def _state_payload() -> dict:
 
 def save_stores() -> None:
     with _store_lock:
-        payload = json.dumps(_state_payload(), default=_json_default, separators=(",", ":"))
+        payload = json.dumps(
+            _json_safe(_state_payload()),
+            default=_json_default,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
         engine = get_engine()
         with engine.begin() as connection:
             if engine.dialect.name == "sqlite":
@@ -88,29 +130,38 @@ def reload_stores() -> bool:
             _stores_initialized = False
             return False
         payload = json.loads(row.payload)
+        if not isinstance(payload, dict):
+            _stores_initialized = False
+            return False
         USERS_STORE.clear()
-        USERS_STORE.update(payload.get("users", {}))
+        users = payload.get("users", {})
+        if isinstance(users, dict):
+            USERS_STORE.update({str(email).lower(): user for email, user in users.items() if isinstance(user, dict)})
         OTP_STORE.clear()
-        OTP_STORE.update(payload.get("otps", {}))
+        otps = payload.get("otps", {})
+        if isinstance(otps, dict):
+            OTP_STORE.update({str(key): value for key, value in otps.items() if isinstance(value, dict)})
         for record in OTP_STORE.values():
             expiry = record.get("expires_at")
             if isinstance(expiry, str):
                 record["expires_at"] = datetime.fromisoformat(expiry)
-        PROJECTS_STORE[:] = payload.get("projects", [])
-        ACTIVITY_STORE[:] = payload.get("activity", [])
-        PROPOSALS_STORE[:] = payload.get("proposals", [])
+        PROJECTS_STORE[:] = _record_list(payload.get("projects"))
+        ACTIVITY_STORE[:] = _string_list(payload.get("activity"))
+        PROPOSALS_STORE[:] = _record_list(payload.get("proposals"))
         for proposal in PROPOSALS_STORE:
             proposal.setdefault("updated_at", proposal.get("created_at"))
-        INQUIRIES_STORE[:] = payload.get("inquiries", [])
-        TEAM_STORE[:] = payload.get("team", [])
-        PROJECT_PAYMENTS_STORE[:] = payload.get("project_payments", [])
+        INQUIRIES_STORE[:] = _record_list(payload.get("inquiries"))
+        TEAM_STORE[:] = _record_list(payload.get("team"))
+        PROJECT_PAYMENTS_STORE[:] = _record_list(payload.get("project_payments"))
         IDEMPOTENCY_STORE.clear()
-        IDEMPOTENCY_STORE.update(payload.get("idempotency", {}))
-        NEXT_PROPOSAL_ID = int(payload.get("next_proposal_id", 1))
-        NEXT_INQUIRY_ID = int(payload.get("next_inquiry_id", 1))
-        NEXT_PROJECT_ID = int(payload.get("next_project_id", max((p["id"] for p in PROJECTS_STORE), default=0) + 1))
-        NEXT_TEAM_ID = int(payload.get("next_team_id", max((m["id"] for m in TEAM_STORE), default=0) + 1))
-        NEXT_PAYMENT_ID = int(payload.get("next_payment_id", max((p["id"] for p in PROJECT_PAYMENTS_STORE), default=0) + 1))
+        idempotency = payload.get("idempotency", {})
+        if isinstance(idempotency, dict):
+            IDEMPOTENCY_STORE.update({key: value for key, value in idempotency.items() if isinstance(value, dict)})
+        NEXT_PROPOSAL_ID = _next_record_id(payload.get("next_proposal_id", 1), PROPOSALS_STORE)
+        NEXT_INQUIRY_ID = _next_record_id(payload.get("next_inquiry_id", 1), INQUIRIES_STORE)
+        NEXT_PROJECT_ID = _next_record_id(payload.get("next_project_id", 1), PROJECTS_STORE)
+        NEXT_TEAM_ID = _next_record_id(payload.get("next_team_id", 1), TEAM_STORE)
+        NEXT_PAYMENT_ID = _next_record_id(payload.get("next_payment_id", 1), PROJECT_PAYMENTS_STORE)
         if "team" not in payload:
             TEAM_STORE[:] = [{"id": i, **member} for i, member in enumerate(REAL_TEAM, start=1)]
             NEXT_TEAM_ID = len(TEAM_STORE) + 1
@@ -135,13 +186,14 @@ def get_audit_logs() -> list[dict]:
     engine = get_engine()
     with engine.connect() as connection:
         rows = connection.execute(select(audit_logs).order_by(audit_logs.c.id)).mappings().all()
-    return [
-        {
-            **dict(row),
-            "details": json.loads(row["details"]),
-        }
-        for row in rows
-    ]
+    events = []
+    for row in rows:
+        try:
+            details = json.loads(row["details"])
+        except (TypeError, ValueError):
+            details = {}
+        events.append({**dict(row), "details": details if isinstance(details, dict) else {}})
+    return events
 
 
 def record_audit(
@@ -168,7 +220,12 @@ def record_audit(
                 entity_type=event["entity_type"],
                 entity_id=event["entity_id"],
                 timestamp=event["timestamp"],
-                details=json.dumps(event["details"], separators=(",", ":")),
+                details=json.dumps(
+                    _json_safe(event["details"]),
+                    default=_json_default,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
             )
         )
         event["id"] = result.inserted_primary_key[0]

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.config import settings
 from app.database import dispose_engine
+from app.routers import admin as admin_router
 from app.routers import inquiries as inquiry_router
 from app.routers.inquiries import reset_inquiry_rate_limiter
 from app.security import decode_access_token, verify_password
@@ -113,11 +114,80 @@ def test_admin_frontend_route_compatibility(client, monkeypatch):
     assert converted.json()["inquiry"]["status"] == "accepted"
     assert converted.json()["project"]["inquiry_id"] == inquiry_id
 
+    assigned_project = client.post(
+        "/api/admin/projects",
+        json={"name": "Founder Selected Project", "founder_email": "vedant.asvatech@gmail.com"},
+        headers=headers,
+    )
+    assert assigned_project.status_code == 201
+    assert assigned_project.json()["owner_founder"] == "vedant.asvatech@gmail.com"
+
     profile = client.patch(
         "/api/admin/settings/profile", json={"full_name": "Founder Profile Updated"}, headers=headers
     )
     assert profile.status_code == 200
     assert profile.json()["user"]["full_name"] == "Founder Profile Updated"
+
+
+def test_admin_empty_collections_and_founders_have_stable_shapes(client, monkeypatch):
+    monkeypatch.setattr(admin_router, "INQUIRIES_STORE", None)
+    monkeypatch.setattr(admin_router, "PROJECTS_STORE", None)
+    monkeypatch.setattr(admin_router, "get_audit_logs", lambda: None)
+    headers = _founder_headers(client)
+
+    assert client.get("/api/admin/inquiries", headers=headers).json() == []
+    assert client.get("/api/admin/projects", headers=headers).json() == []
+    assert client.get("/api/admin/audit-logs", headers=headers).json() == []
+    founders = client.get("/api/admin/founders", headers=headers)
+    assert founders.status_code == 200
+    assert [(founder["full_name"], founder["email"]) for founder in founders.json()] == [
+        ("Abhay Rajesh Patle", "abhayp.asvatech@gmail.com"),
+        ("Shubham Sharnagate", "shubham.asvatech@gmail.com"),
+        ("Aniket Patil", "mraniketpatil64@gmail.com"),
+        ("Vedant S. Kharabe", "vedant.asvatech@gmail.com"),
+    ]
+    summary = client.get("/api/admin/dashboard/summary", headers=headers).json()
+    assert summary["inquiries_total"] == 0
+    assert summary["projects_total"] == 0
+    assert summary["agreed_amount"] == 0
+    assert summary["received_amount"] == 0
+    assert summary["pending_amount"] == 0
+    assert set(summary["inquiries_by_status"].values()) == {0}
+    assert set(summary["projects_by_status"].values()) == {0}
+
+
+def test_admin_lists_and_summary_normalize_malformed_persisted_records(client, monkeypatch):
+    monkeypatch.setattr(
+        admin_router,
+        "INQUIRIES_STORE",
+        [{"id": 1, "name": None, "email": {}, "phone": None, "status": [], "brief": ["bad"], "notifications": None}],
+    )
+    monkeypatch.setattr(
+        admin_router,
+        "PROJECTS_STORE",
+        [{"id": 1, "name": None, "status": [], "progress": "bad", "agreed_amount": None, "received_amount": "bad", "pending_amount": float("nan")}],
+    )
+    monkeypatch.setattr(admin_router, "get_audit_logs", lambda: [{"id": 1, "details": []}])
+    headers = _founder_headers(client)
+
+    inquiries = client.get("/api/admin/inquiries", headers=headers).json()
+    assert inquiries[0]["name"] == inquiries[0]["email"] == inquiries[0]["phone"] == ""
+    assert inquiries[0]["status"] == "new"
+    assert inquiries[0]["brief"] == ""
+    assert inquiries[0]["notifications"]["email"]["status"] == "queued"
+
+    projects = client.get("/api/admin/projects", headers=headers).json()
+    assert projects[0]["name"] == ""
+    assert projects[0]["status"] == "beginning"
+    assert projects[0]["progress"] == 0
+    assert projects[0]["agreed_amount"] == projects[0]["received_amount"] == projects[0]["pending_amount"] == 0
+
+    audit_logs = client.get("/api/admin/audit-logs", headers=headers).json()
+    assert audit_logs[0]["details"] == {}
+    summary = client.get("/api/admin/overview", headers=headers).json()
+    assert summary["inquiries_total"] == summary["projects_total"] == 1
+    assert summary["projects_by_status"]["beginning"] == 1
+    assert summary["agreed_amount"] == summary["received_amount"] == summary["pending_amount"] == 0
 
 
 def test_live_frontend_cors_and_options_preflight(client):
