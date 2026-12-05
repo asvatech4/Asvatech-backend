@@ -17,7 +17,7 @@ from app.store import (
     record_audit,
     save_stores,
 )
-from app.validation import CleanStr
+from app.validation import CleanStr, normalize_project_lifecycle
 
 router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
@@ -82,6 +82,20 @@ class InquiryConvertRequest(BaseModel):
         return None if isinstance(value, str) and not value.strip() else value
 
 
+class ProjectPaymentCreate(BaseModel):
+    amount: float = Field(gt=0)
+    payment_date: date
+    mode: CleanStr = Field(min_length=2, max_length=40)
+    note: CleanStr = Field(default="", max_length=500)
+
+    @field_validator("amount")
+    @classmethod
+    def amount_must_be_finite(cls, value: float) -> float:
+        if not isfinite(value):
+            raise ValueError("Payment amount must be finite")
+        return value
+
+
 class AdminProjectCreate(BaseModel):
     name: CleanStr = Field(
         min_length=2,
@@ -105,11 +119,15 @@ class AdminProjectCreate(BaseModel):
     status: CleanStr = Field(
         default="beginning",
         pattern="^(beginning|in_progress|completed)$",
-        validation_alias=AliasChoices("status", "stage", "lifecycle_stage"),
+        validation_alias=AliasChoices("status", "lifecycle", "stage", "lifecycle_stage"),
     )
     agreed_amount: float = Field(default=0, ge=0)
     start_date: date | None = None
     target_end_date: date | None = None
+    payments: list[ProjectPaymentCreate] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("payments", "ledger", "ledger_entries"),
+    )
 
     @field_validator("owner_founder", mode="before")
     @classmethod
@@ -124,7 +142,14 @@ class AdminProjectCreate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_project_status(cls, value):
-        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
+        return normalize_project_lifecycle(value)
+
+    @field_validator("agreed_amount")
+    @classmethod
+    def agreed_amount_must_be_finite(cls, value: float) -> float:
+        if not isfinite(value):
+            raise ValueError("Agreed amount must be finite")
+        return value
 
     @field_validator("start_date", "target_end_date", mode="before")
     @classmethod
@@ -156,7 +181,7 @@ class AdminProjectUpdate(BaseModel):
     status: CleanStr | None = Field(
         default=None,
         pattern="^(beginning|in_progress|completed)$",
-        validation_alias=AliasChoices("status", "stage", "lifecycle_stage"),
+        validation_alias=AliasChoices("status", "lifecycle", "stage", "lifecycle_stage"),
     )
     agreed_amount: float | None = Field(default=None, ge=0)
     start_date: date | None = None
@@ -175,19 +200,19 @@ class AdminProjectUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_project_status(cls, value):
-        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
+        return normalize_project_lifecycle(value)
+
+    @field_validator("agreed_amount")
+    @classmethod
+    def agreed_amount_must_be_finite(cls, value: float | None) -> float | None:
+        if value is not None and not isfinite(value):
+            raise ValueError("Agreed amount must be finite")
+        return value
 
     @field_validator("start_date", "target_end_date", mode="before")
     @classmethod
     def blank_dates_are_unset(cls, value):
         return None if isinstance(value, str) and not value.strip() else value
-
-
-class ProjectPaymentCreate(BaseModel):
-    amount: float = Field(gt=0)
-    payment_date: date
-    mode: CleanStr = Field(min_length=2, max_length=40)
-    note: CleanStr = Field(default="", max_length=500)
 
 
 class TeamCreate(BaseModel):
@@ -365,20 +390,32 @@ def _project_records(value: object) -> list[dict]:
         record_id = _safe_int(item.get("id"))
         if record_id <= 0:
             continue
-        project_status = item.get("status")
+        project_status = normalize_project_lifecycle(item.get("status"))
+        agreed_amount = max(_amount(item.get("agreed_amount")), 0)
+        ledger_payments = [payment for payment in PROJECT_PAYMENTS_STORE if payment.get("project_id") == record_id]
+        received_amount = sum(max(_amount(payment.get("amount")), 0) for payment in ledger_payments)
+        raw_owner = (
+            item.get("owner_founder")
+            or item.get("founder_email")
+            or item.get("assigned_founder")
+            or item.get("owner")
+        )
+        normalized_owner = normalize_email_input(raw_owner)
+        owner_founder = str(normalized_owner or "").strip().lower()
+        owner_name = _owner_name(owner_founder) if owner_founder in FOUNDER_EMAILS else _text(item.get("owner"))
         project = {
             **item,
             "id": record_id,
             "name": _text(item.get("name")),
-            "owner_founder": _text(item.get("owner_founder")).strip().lower(),
-            "owner": _text(item.get("owner")),
+            "owner_founder": owner_founder,
+            "owner": owner_name,
             "client_name": _text(item.get("client_name")),
             "client_email": _text(item.get("client_email")).strip().lower(),
             "status": project_status if isinstance(project_status, str) and project_status in {"beginning", "in_progress", "completed"} else "beginning",
             "progress": min(max(_safe_int(item.get("progress")), 0), 100),
-            "agreed_amount": _amount(item.get("agreed_amount")),
-            "received_amount": _amount(item.get("received_amount")),
-            "pending_amount": _amount(item.get("pending_amount")),
+            "agreed_amount": agreed_amount,
+            "received_amount": received_amount,
+            "pending_amount": max(agreed_amount - received_amount, 0),
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
         }
@@ -411,6 +448,14 @@ def _audit_records(value: object) -> list[dict]:
             "details": details if isinstance(details, dict) else {},
         })
     return events
+
+
+def _project_payments(project_id: int) -> list[dict]:
+    return [
+        _json_safe(payment)
+        for payment in PROJECT_PAYMENTS_STORE
+        if _safe_int(payment.get("project_id")) == project_id
+    ]
 
 
 @router.get("/audit-logs")
@@ -618,15 +663,30 @@ def list_projects(actor: dict = Depends(require_founder)):
 def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
     now = datetime.now(timezone.utc).isoformat()
     project_data = payload.model_dump(mode="json")
+    initial_payments = project_data.pop("payments", [])
     project_data["owner_founder"] = _validate_owner(str(project_data.get("owner_founder") or actor["email"]))
     project_data["owner"] = _owner_name(project_data["owner_founder"])
     progress_by_status = {"beginning": 0, "in_progress": 10, "completed": 100}
+    ledger = []
+    for entry in initial_payments:
+        payment = {
+            "id": store.NEXT_PAYMENT_ID,
+            "project_id": store.NEXT_PROJECT_ID,
+            **entry,
+            "recorded_by": actor["email"].strip().lower(),
+            "created_at": now,
+        }
+        ledger.append(payment)
+        PROJECT_PAYMENTS_STORE.append(payment)
+        store.NEXT_PAYMENT_ID += 1
+    received_amount = sum(max(_amount(payment.get("amount")), 0) for payment in ledger)
+    agreed_amount = max(_amount(project_data.get("agreed_amount")), 0)
     project = {
         "id": store.NEXT_PROJECT_ID,
         **project_data,
         "progress": progress_by_status[payload.status],
-        "received_amount": 0.0,
-        "pending_amount": payload.agreed_amount,
+        "received_amount": received_amount,
+        "pending_amount": max(agreed_amount - received_amount, 0),
         "accepted_at": now,
         "created_at": now,
         "updated_at": now,
@@ -635,13 +695,20 @@ def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_fo
     store.NEXT_PROJECT_ID += 1
     save_stores()
     _audit(actor, "project.created", "project", project["id"], {"name": project["name"]})
-    return project
+    for payment in ledger:
+        _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {
+            "project_id": project["id"],
+            "amount": payment["amount"],
+        })
+    serialized = _project_records([project])[0]
+    return {**serialized, "payments": _project_payments(project["id"])}
 
 
 @router.get("/projects/{project_id}")
 def get_project(project_id: int, actor: dict = Depends(require_founder)):
     project = _project(project_id)
-    return {**project, "payments": [p for p in PROJECT_PAYMENTS_STORE if p["project_id"] == project_id]}
+    serialized = _project_records([project])[0]
+    return {**serialized, "payments": _project_payments(project_id)}
 
 
 @router.patch("/projects/{project_id}")
@@ -652,9 +719,10 @@ def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = D
         changes["owner_founder"] = _validate_owner(str(changes["owner_founder"]))
         changes["owner"] = _owner_name(changes["owner_founder"])
     if "status" in changes:
+        current_status = normalize_project_lifecycle(project.get("status"))
         valid = {"beginning": {"in_progress"}, "in_progress": {"completed"}, "completed": set()}
-        if changes["status"] != project["status"] and changes["status"] not in valid.get(project["status"], set()):
-            raise HTTPException(status_code=409, detail=f"Invalid project transition: {project['status']} -> {changes['status']}")
+        if changes["status"] != current_status and changes["status"] not in valid.get(current_status, set()):
+            raise HTTPException(status_code=409, detail=f"Invalid project transition: {current_status} -> {changes['status']}")
         if changes["status"] == "completed":
             changes["progress"] = 100
         elif changes["status"] == "in_progress":
@@ -664,13 +732,13 @@ def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = D
     old = {key: project.get(key) for key in changes}
     project.update(changes)
     project["updated_at"] = datetime.now(timezone.utc).isoformat()
-    project["pending_amount"] = max(
-        _amount(project.get("agreed_amount")) - _amount(project.get("received_amount")),
-        0,
-    )
+    ledger_payments = _project_payments(project_id)
+    project["received_amount"] = sum(max(_amount(payment.get("amount")), 0) for payment in ledger_payments)
+    project["pending_amount"] = max(max(_amount(project.get("agreed_amount")), 0) - project["received_amount"], 0)
     save_stores()
     _audit(actor, "project.updated", "project", project_id, {"before": old, "after": changes})
-    return project
+    serialized = _project_records([project])[0]
+    return {**serialized, "payments": _project_payments(project_id)}
 
 
 @router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -690,27 +758,30 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
         "id": store.NEXT_PAYMENT_ID,
         "project_id": project_id,
         **payload.model_dump(mode="json"),
-        "recorded_by": actor["email"],
+        "recorded_by": actor["email"].strip().lower(),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     PROJECT_PAYMENTS_STORE.append(payment)
-    project["received_amount"] = float(project.get("received_amount", 0)) + payload.amount
-    project["pending_amount"] = max(float(project.get("agreed_amount", 0)) - project["received_amount"], 0)
+    project_payments = _project_payments(project_id)
+    project["received_amount"] = sum(max(_amount(entry.get("amount")), 0) for entry in project_payments)
+    project["pending_amount"] = max(max(_amount(project.get("agreed_amount")), 0) - project["received_amount"], 0)
     project["updated_at"] = payment["created_at"]
     store.NEXT_PAYMENT_ID += 1
     save_stores()
     _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {"project_id": project_id, "amount": payload.amount})
+    serialized_project = _project_records([project])[0]
+    serialized_project["payments"] = _project_payments(project_id)
     return {
         **payment,
         "project_financials": {key: project[key] for key in ("agreed_amount", "received_amount", "pending_amount")},
-        "project": project,
+        "project": serialized_project,
     }
 
 
 @router.get("/projects/{project_id}/payments")
 def list_project_payments(project_id: int, actor: dict = Depends(require_founder)):
     _project(project_id)
-    return [payment for payment in PROJECT_PAYMENTS_STORE if payment["project_id"] == project_id]
+    return _project_payments(project_id)
 
 
 @router.get("/team")

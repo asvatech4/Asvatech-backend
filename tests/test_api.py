@@ -1060,6 +1060,9 @@ def test_unconfigured_inquiry_email_failure_is_persisted_without_rejecting(clien
 
 
 def test_full_project_payload_normalization_persistence_and_audit_actor(client, monkeypatch):
+    assert admin_router.AdminProjectCreate(name="Beginning Case", status=" Beginning ").status == "beginning"
+    assert admin_router.AdminProjectUpdate(lifecycle=" In Progress ").status == "in_progress"
+    assert admin_router.AdminProjectUpdate(stage="Completed").status == "completed"
     monkeypatch.setattr(inquiry_router, "_dispatch_email", lambda inquiry: None)
     monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
     combined_login = client.post(
@@ -1143,6 +1146,9 @@ def test_full_project_payload_normalization_persistence_and_audit_actor(client, 
             "start_date": "2026-12-01",
             "target_end_date": "2027-02-01",
             "agreed_amount": 1200,
+            "ledger_entries": [
+                {"amount": 100, "payment_date": "2026-12-02", "mode": "deposit"},
+            ],
         },
         headers=headers,
     )
@@ -1155,7 +1161,9 @@ def test_full_project_payload_normalization_persistence_and_audit_actor(client, 
     assert project["owner"] == "Shubham Sharnagate"
     assert project["status"] == "in_progress"
     assert project["progress"] == 10
-    assert project["pending_amount"] == 1200
+    assert project["received_amount"] == 100
+    assert project["pending_amount"] == 1100
+    assert len(project["payments"]) == 1
 
     updated = client.patch(
         f"/api/admin/projects/{project['id']}",
@@ -1174,7 +1182,9 @@ def test_full_project_payload_normalization_persistence_and_audit_actor(client, 
     assert updated.json()["owner"] == "Aniket Patil"
     assert updated.json()["status"] == "completed"
     assert updated.json()["progress"] == 100
-    assert updated.json()["pending_amount"] == 1800
+    assert updated.json()["received_amount"] == 100
+    assert updated.json()["pending_amount"] == 1700
+    assert len(updated.json()["payments"]) == 1
 
     payment = client.post(
         f"/api/admin/projects/{project['id']}/payments",
@@ -1182,13 +1192,15 @@ def test_full_project_payload_normalization_persistence_and_audit_actor(client, 
         headers=headers,
     )
     assert payment.status_code == 201
-    assert payment.json()["project"]["received_amount"] == 350
-    assert payment.json()["project"]["pending_amount"] == 1450
-    assert client.get(f"/api/admin/projects/{project['id']}", headers=headers).json()["payments"][0]["amount"] == 350
+    assert payment.json()["project"]["received_amount"] == 450
+    assert payment.json()["project"]["pending_amount"] == 1350
+    assert [entry["amount"] for entry in client.get(
+        f"/api/admin/projects/{project['id']}", headers=headers
+    ).json()["payments"]] == [100, 350]
     assert store.reload_stores() is True
     persisted = next(row for row in store.PROJECTS_STORE if row["id"] == project["id"])
     assert persisted["owner_founder"] == "mraniketpatil64@gmail.com"
-    assert persisted["pending_amount"] == 1450
+    assert persisted["pending_amount"] == 1350
 
     phone_only_proposal = client.post(
         "/api/proposals",

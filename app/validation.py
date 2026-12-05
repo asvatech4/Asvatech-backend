@@ -6,3 +6,9 @@ from pydantic import StringConstraints
 
 
 CleanStr = Annotated[str, StringConstraints(strict=True, strip_whitespace=True)]
+
+
+def normalize_project_lifecycle(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    return value.strip().lower().replace(" ", "_").replace("-", "_")

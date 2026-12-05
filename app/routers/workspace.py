@@ -12,7 +12,7 @@ from app.seed_real import (
 from app.security import decode_access_token
 from app.store import ACTIVITY_STORE, INQUIRIES_STORE, PROJECTS_STORE, PROPOSALS_STORE, TEAM_STORE, USERS_STORE, record_audit, save_stores
 from app.routers.auth import _user_public
-from app.validation import CleanStr
+from app.validation import CleanStr, normalize_project_lifecycle
 from app.email_utils import normalize_email_input
 
 router = APIRouter(prefix="/api", tags=["Workspace & Team"])
@@ -35,7 +35,7 @@ class ProjectProgressUpdate(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_project_status(cls, value):
-        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
+        return normalize_project_lifecycle(value)
 
 def _require_user(authorization: str | None) -> dict:
     if not authorization or not authorization.lower().startswith("bearer "):
