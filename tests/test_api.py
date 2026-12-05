@@ -1188,10 +1188,29 @@ def test_full_project_payload_normalization_persistence_and_audit_actor(client, 
 
     payment = client.post(
         f"/api/admin/projects/{project['id']}/payments",
-        json={"amount": 350, "payment_date": "2026-12-04", "mode": "bank transfer"},
+        json={
+            "amount": "350",
+            "date": "2026-12-04",
+            "mode": "Bank Transfer",
+            "founder": "Vedant S. Kharabe (VEDANT.ASVATECH@GMAIL.COM)",
+            "note": "",
+        },
         headers=headers,
     )
     assert payment.status_code == 201
+    assert payment.json()["amount"] == 350
+    assert payment.json()["date"] == payment.json()["payment_date"] == "2026-12-04"
+    assert payment.json()["mode"] == "Bank Transfer"
+    assert payment.json()["founder"] == "vedant.asvatech@gmail.com"
+    assert payment.json()["founder_name"] == "Vedant S. Kharabe"
+    assert payment.json()["note"] == ""
+    assert payment.json()["receipt_reference"] == payment.json()["receipt_id"]
+    assert payment.json()["agreed_amount"] == 1800
+    assert payment.json()["received_amount"] == 450
+    assert payment.json()["pending_amount"] == 1350
+    assert payment.json()["audit_log"]["action"] == "project.payment_recorded"
+    assert payment.json()["audit_log"]["actor_name"] == "Abhay Rajesh Patle"
+    assert datetime.fromisoformat(payment.json()["audit_log"]["timestamp"])
     assert payment.json()["project"]["received_amount"] == 450
     assert payment.json()["project"]["pending_amount"] == 1350
     assert [entry["amount"] for entry in client.get(

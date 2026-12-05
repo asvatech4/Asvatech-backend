@@ -84,9 +84,20 @@ class InquiryConvertRequest(BaseModel):
 
 class ProjectPaymentCreate(BaseModel):
     amount: float = Field(gt=0)
-    payment_date: date
+    payment_date: date = Field(validation_alias=AliasChoices("payment_date", "date"))
     mode: CleanStr = Field(min_length=2, max_length=40)
-    note: CleanStr = Field(default="", max_length=500)
+    founder: EmailStr | None = Field(default=None, validation_alias=AliasChoices("founder", "founder_email"))
+    note: CleanStr | None = Field(default="", max_length=500)
+
+    @field_validator("founder", mode="before")
+    @classmethod
+    def normalize_payment_founder(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def normalize_payment_note(cls, value):
+        return "" if value is None else value
 
     @field_validator("amount")
     @classmethod
@@ -272,8 +283,37 @@ def _project(project_id: int) -> dict:
     return project
 
 
-def _audit(actor: dict, action: str, entity_type: str, entity_id: int | str, details: dict | None = None) -> None:
-    record_audit(actor["email"], action, entity_type, entity_id, details)
+def _audit(actor: dict, action: str, entity_type: str, entity_id: int | str, details: dict | None = None) -> dict:
+    return record_audit(actor["email"], action, entity_type, entity_id, details)
+
+
+def _create_payment_record(
+    project_id: int,
+    payload: ProjectPaymentCreate,
+    actor: dict,
+    created_at: str,
+) -> dict:
+    payment_id = store.NEXT_PAYMENT_ID
+    founder = _validate_owner(str(payload.founder or actor["email"]))
+    receipt_reference = f"ASVA-PAY-{payment_id:06d}"
+    payment_date = payload.payment_date.isoformat()
+    record = {
+        "id": payment_id,
+        "receipt_reference": receipt_reference,
+        "receipt_id": receipt_reference,
+        "project_id": project_id,
+        "amount": float(payload.amount),
+        "payment_date": payment_date,
+        "date": payment_date,
+        "mode": payload.mode,
+        "founder": founder,
+        "founder_name": _owner_name(founder),
+        "note": payload.note or "",
+        "recorded_by": actor["email"].strip().lower(),
+        "created_at": created_at,
+    }
+    store.NEXT_PAYMENT_ID += 1
+    return record
 
 
 def _records(value: object) -> list[dict]:
@@ -663,22 +703,15 @@ def list_projects(actor: dict = Depends(require_founder)):
 def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
     now = datetime.now(timezone.utc).isoformat()
     project_data = payload.model_dump(mode="json")
-    initial_payments = project_data.pop("payments", [])
+    project_data.pop("payments", None)
     project_data["owner_founder"] = _validate_owner(str(project_data.get("owner_founder") or actor["email"]))
     project_data["owner"] = _owner_name(project_data["owner_founder"])
     progress_by_status = {"beginning": 0, "in_progress": 10, "completed": 100}
     ledger = []
-    for entry in initial_payments:
-        payment = {
-            "id": store.NEXT_PAYMENT_ID,
-            "project_id": store.NEXT_PROJECT_ID,
-            **entry,
-            "recorded_by": actor["email"].strip().lower(),
-            "created_at": now,
-        }
+    for entry in payload.payments:
+        payment = _create_payment_record(store.NEXT_PROJECT_ID, entry, actor, now)
         ledger.append(payment)
         PROJECT_PAYMENTS_STORE.append(payment)
-        store.NEXT_PAYMENT_ID += 1
     received_amount = sum(max(_amount(payment.get("amount")), 0) for payment in ledger)
     agreed_amount = max(_amount(project_data.get("agreed_amount")), 0)
     project = {
@@ -699,6 +732,8 @@ def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_fo
         _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {
             "project_id": project["id"],
             "amount": payment["amount"],
+            "receipt_reference": payment["receipt_reference"],
+            "founder": payment["founder"],
         })
     serialized = _project_records([project])[0]
     return {**serialized, "payments": _project_payments(project["id"])}
@@ -754,27 +789,42 @@ def delete_project(project_id: int, actor: dict = Depends(require_founder)):
 @router.post("/projects/{project_id}/payments", status_code=status.HTTP_201_CREATED)
 def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: dict = Depends(require_founder)):
     project = _project(project_id)
-    payment = {
-        "id": store.NEXT_PAYMENT_ID,
-        "project_id": project_id,
-        **payload.model_dump(mode="json"),
-        "recorded_by": actor["email"].strip().lower(),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
+    payment = _create_payment_record(
+        project_id,
+        payload,
+        actor,
+        datetime.now(timezone.utc).isoformat(),
+    )
     PROJECT_PAYMENTS_STORE.append(payment)
     project_payments = _project_payments(project_id)
     project["received_amount"] = sum(max(_amount(entry.get("amount")), 0) for entry in project_payments)
     project["pending_amount"] = max(max(_amount(project.get("agreed_amount")), 0) - project["received_amount"], 0)
     project["updated_at"] = payment["created_at"]
-    store.NEXT_PAYMENT_ID += 1
     save_stores()
-    _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {"project_id": project_id, "amount": payload.amount})
+    audit_log = _audit(
+        actor,
+        "project.payment_recorded",
+        "project_payment",
+        payment["id"],
+        {
+            "project_id": project_id,
+            "amount": payload.amount,
+            "receipt_reference": payment["receipt_reference"],
+            "founder": payment["founder"],
+        },
+    )
     serialized_project = _project_records([project])[0]
     serialized_project["payments"] = _project_payments(project_id)
+    project_financials = {
+        key: serialized_project[key]
+        for key in ("agreed_amount", "received_amount", "pending_amount")
+    }
     return {
         **payment,
-        "project_financials": {key: project[key] for key in ("agreed_amount", "received_amount", "pending_amount")},
+        **project_financials,
+        "project_financials": project_financials,
         "project": serialized_project,
+        "audit_log": audit_log,
     }
 
 
