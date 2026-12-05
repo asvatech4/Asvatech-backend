@@ -1,7 +1,7 @@
 import json
 import math
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -73,6 +73,13 @@ def _next_record_id(value: object, records: list[dict]) -> int:
     return max(requested, greatest_existing + 1)
 
 
+def _normalize_stored_email(value: object) -> str | None:
+    if not isinstance(value, str):
+        return value if value is None else None
+    normalized = value.strip().lower()
+    return normalized or None
+
+
 def _state_payload() -> dict:
     return {
         "users": USERS_STORE,
@@ -135,8 +142,16 @@ def reload_stores() -> bool:
             return False
         USERS_STORE.clear()
         users = payload.get("users", {})
+        email_fields_changed = False
         if isinstance(users, dict):
-            USERS_STORE.update({str(email).lower(): user for email, user in users.items() if isinstance(user, dict)})
+            for raw_email, user in users.items():
+                if not isinstance(user, dict):
+                    continue
+                email = str(raw_email).strip().lower()
+                if user.get("email") != email:
+                    user["email"] = email
+                    email_fields_changed = True
+                USERS_STORE[email] = user
         OTP_STORE.clear()
         otps = payload.get("otps", {})
         if isinstance(otps, dict):
@@ -149,9 +164,32 @@ def reload_stores() -> bool:
         ACTIVITY_STORE[:] = _string_list(payload.get("activity"))
         PROPOSALS_STORE[:] = _record_list(payload.get("proposals"))
         for proposal in PROPOSALS_STORE:
+            for field in ("email", "work_email"):
+                normalized = _normalize_stored_email(proposal.get(field))
+                if proposal.get(field) != normalized:
+                    proposal[field] = normalized
+                    email_fields_changed = True
+        for proposal in PROPOSALS_STORE:
             proposal.setdefault("updated_at", proposal.get("created_at"))
         INQUIRIES_STORE[:] = _record_list(payload.get("inquiries"))
+        for inquiry in INQUIRIES_STORE:
+            for field in ("email", "work_email"):
+                normalized = _normalize_stored_email(inquiry.get(field))
+                if inquiry.get(field) != normalized:
+                    inquiry[field] = normalized
+                    email_fields_changed = True
+        for project in PROJECTS_STORE:
+            for field in ("owner_founder", "client_email"):
+                normalized = _normalize_stored_email(project.get(field))
+                if project.get(field) != normalized:
+                    project[field] = normalized
+                    email_fields_changed = True
         TEAM_STORE[:] = _record_list(payload.get("team"))
+        for member in TEAM_STORE:
+            normalized = _normalize_stored_email(member.get("email"))
+            if member.get("email") != normalized:
+                member["email"] = normalized
+                email_fields_changed = True
         PROJECT_PAYMENTS_STORE[:] = _record_list(payload.get("project_payments"))
         IDEMPOTENCY_STORE.clear()
         idempotency = payload.get("idempotency", {})
@@ -177,7 +215,7 @@ def reload_stores() -> bool:
             project.setdefault("pending_amount", 0.0)
         founders_changed = _sync_seeded_founders()
         _stores_initialized = True
-        if founders_changed:
+        if founders_changed or email_fields_changed:
             save_stores()
         return True
 
@@ -192,8 +230,43 @@ def get_audit_logs() -> list[dict]:
             details = json.loads(row["details"])
         except (TypeError, ValueError):
             details = {}
-        events.append({**dict(row), "details": details if isinstance(details, dict) else {}})
+        event = dict(row)
+        timestamp = _valid_audit_timestamp(event.get("timestamp"))
+        founder = str(event.get("actor_founder") or "")
+        actor_name = str(event.get("actor_name") or "").strip() or _founder_display_name(founder)
+        events.append({
+            **event,
+            "actor_name": actor_name,
+            "actor": actor_name,
+            "user_name": actor_name,
+            "timestamp": timestamp,
+            "created_at": timestamp,
+            "details": details if isinstance(details, dict) else {},
+        })
     return events
+
+
+def _founder_display_name(email: str) -> str:
+    normalized = email.strip().lower()
+    user = USERS_STORE.get(normalized)
+    if user and isinstance(user.get("full_name"), str) and user["full_name"].strip():
+        return user["full_name"].strip()
+    member = next((member for member in REAL_TEAM if member["email"].strip().lower() == normalized), None)
+    if member and member.get("name"):
+        return str(member["name"])
+    return normalized or "System"
+
+
+def _valid_audit_timestamp(value: object) -> str:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.isoformat()
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc).isoformat()
 
 
 def record_audit(
@@ -203,12 +276,19 @@ def record_audit(
     entity_id: str | int,
     details: dict | None = None,
 ) -> dict:
+    normalized_actor = actor_founder.strip().lower()
+    actor_name = _founder_display_name(normalized_actor)
+    timestamp = datetime.now(timezone.utc).isoformat()
     event = {
-        "actor_founder": actor_founder.lower(),
+        "actor_founder": normalized_actor or "system",
+        "actor_name": actor_name,
+        "actor": actor_name,
+        "user_name": actor_name,
         "action": action,
         "entity_type": entity_type,
         "entity_id": str(entity_id),
-        "timestamp": datetime.now().astimezone().isoformat(),
+        "timestamp": timestamp,
+        "created_at": timestamp,
         "details": details or {},
     }
     engine = get_engine()
@@ -216,6 +296,7 @@ def record_audit(
         result = connection.execute(
             insert(audit_logs).values(
                 actor_founder=event["actor_founder"],
+                actor_name=event["actor_name"],
                 action=event["action"],
                 entity_type=event["entity_type"],
                 entity_id=event["entity_id"],
@@ -248,7 +329,7 @@ def _sync_seeded_founders() -> bool:
     """Ensure seeded founder accounts use the current password and access flags."""
     changed = False
     replacement_hash: str | None = None
-    members_by_email = {member["email"].lower(): member for member in REAL_TEAM}
+    members_by_email = {member["email"].strip().lower(): member for member in REAL_TEAM}
     for index, email in enumerate(FOUNDER_EMAILS, start=1):
         member = members_by_email[email]
         user = USERS_STORE.get(email)
@@ -297,7 +378,7 @@ def reset_and_seed_stores() -> None:
 
     default_password_hash = hash_password(SEEDED_FOUNDER_PASSWORD)
     for member_id, member in enumerate(REAL_TEAM, start=1):
-        email = member["email"].lower()
+        email = member["email"].strip().lower()
         USERS_STORE[email] = {
             "id": member_id,
             "full_name": member["name"],

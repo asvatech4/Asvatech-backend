@@ -1,7 +1,7 @@
 ﻿from fastapi import APIRouter, Header, HTTPException, status
 from datetime import datetime, timezone
 
-from pydantic import AliasChoices, BaseModel, EmailStr, Field
+from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator
 from app.seed_real import (
     COMPANY_INFO,
     FOUNDER_EMAILS,
@@ -13,6 +13,7 @@ from app.security import decode_access_token
 from app.store import ACTIVITY_STORE, INQUIRIES_STORE, PROJECTS_STORE, PROPOSALS_STORE, TEAM_STORE, USERS_STORE, record_audit, save_stores
 from app.routers.auth import _user_public
 from app.validation import CleanStr
+from app.email_utils import normalize_email_input
 
 router = APIRouter(prefix="/api", tags=["Workspace & Team"])
 
@@ -22,9 +23,19 @@ class ProjectCreate(BaseModel):
     owner_founder: EmailStr | None = Field(default=None, validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"))
     progress: int = Field(default=10, ge=0, le=100)
 
+    @field_validator("owner_founder", mode="before")
+    @classmethod
+    def normalize_project_owner(cls, value):
+        return normalize_email_input(value)
+
 class ProjectProgressUpdate(BaseModel):
     progress: int = Field(..., ge=0, le=100)
     status: CleanStr | None = Field(default=None, pattern="^(beginning|in_progress|completed)$")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_project_status(cls, value):
+        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
 
 def _require_user(authorization: str | None) -> dict:
     if not authorization or not authorization.lower().startswith("bearer "):
@@ -33,7 +44,7 @@ def _require_user(authorization: str | None) -> dict:
     claims = decode_access_token(token)
     if not claims:
         raise HTTPException(status_code=401, detail="Token expired or invalid")
-    email = str(claims.get("sub", "")).lower()
+    email = str(claims.get("sub", "")).strip().lower()
     user = USERS_STORE.get(email)
     if not user:
         raise HTTPException(status_code=401, detail="Authenticated user not found")
@@ -42,7 +53,7 @@ def _require_user(authorization: str | None) -> dict:
 
 def _require_founder(authorization: str | None) -> dict:
     user = _require_user(authorization)
-    if user["email"].lower() not in FOUNDER_EMAILS or user.get("account_type") != "founder":
+    if user["email"].strip().lower() not in FOUNDER_EMAILS or user.get("account_type") != "founder":
         raise HTTPException(
             status_code=403,
             detail="Founder workspace access restricted to AsvaTech team",
@@ -65,7 +76,20 @@ def get_public_projects():
 
 @router.get("/case-studies-real")
 def get_real_case_studies():
-    return {"items": REAL_PROJECTS_AND_CASE_STUDIES}
+    items = []
+    for study in REAL_PROJECTS_AND_CASE_STUDIES:
+        if not isinstance(study, dict):
+            continue
+        tech = study.get("tech")
+        items.append({
+            "title": str(study.get("title") or ""),
+            "lead": str(study.get("lead") or ""),
+            "tag": str(study.get("tag") or ""),
+            "summary": str(study.get("summary") or ""),
+            "detail": str(study.get("detail") or ""),
+            "tech": [str(item) for item in tech if item is not None] if isinstance(tech, list) else [],
+        })
+    return {"items": items}
 
 @router.get("/services")
 def get_services():
@@ -96,13 +120,16 @@ def client_portal(authorization: str | None = Header(default=None)):
     user = _require_user(authorization)
     user_proposals = [
         proposal for proposal in PROPOSALS_STORE
-        if proposal["email"].lower() == user["email"].lower()
+        if str(proposal.get("email") or "").strip().lower() == user["email"].strip().lower()
     ]
-    user_inquiries = [inquiry for inquiry in INQUIRIES_STORE if inquiry["email"].lower() == user["email"].lower()]
+    user_inquiries = [
+        inquiry for inquiry in INQUIRIES_STORE
+        if str(inquiry.get("email") or "").strip().lower() == user["email"].strip().lower()
+    ]
     inquiry_ids = {inquiry["id"] for inquiry in user_inquiries}
     user_projects = [
         project for project in PROJECTS_STORE
-        if project.get("client_email", "").lower() == user["email"].lower()
+        if str(project.get("client_email") or "").strip().lower() == user["email"].strip().lower()
         or project.get("inquiry_id") in inquiry_ids
     ]
     has_selected_project = bool(user_proposals) or any(inquiry.get("project_id") for inquiry in user_inquiries)
@@ -136,18 +163,22 @@ def create_workspace_project(payload: ProjectCreate, authorization: str | None =
             continue
     new_id = max(existing_ids, default=0) + 1
     now = datetime.now(timezone.utc).isoformat()
-    selected_owner = str(payload.owner_founder or payload.owner or founder["email"]).strip().lower()
+    selected_owner = str(
+        normalize_email_input(payload.owner_founder)
+        or normalize_email_input(payload.owner)
+        or founder["email"]
+    ).strip().lower()
     selected_member = next(
         (
             member
             for member in REAL_TEAM
-            if selected_owner in {member["email"].lower(), member["name"].strip().lower()}
+            if selected_owner in {member["email"].strip().lower(), member["name"].strip().lower()}
         ),
         None,
     )
     if selected_member is None:
         raise HTTPException(status_code=422, detail="Project owner must be selected from the AsvaTech founders")
-    owner_founder = selected_member["email"].lower()
+    owner_founder = selected_member["email"].strip().lower()
     item = {
         "id": new_id,
         "name": payload.name.strip(),

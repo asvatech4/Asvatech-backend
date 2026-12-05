@@ -1,4 +1,5 @@
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -81,8 +82,18 @@ def test_admin_frontend_route_compatibility(client, monkeypatch):
     assert overview.status_code == summary.status_code == 200
     assert overview.json() == summary.json()
 
+    normalized_new = client.patch(
+        f"/api/admin/inquiries/{inquiry_id}/status",
+        json={"status": "New", "owner_founder": "", "start_date": "", "target_end_date": ""},
+        headers=headers,
+    )
+    assert normalized_new.status_code == 200
+    assert normalized_new.json()["status"] == "new"
+
     approved = client.patch(
-        f"/api/admin/inquiries/{inquiry_id}", json={"status": "approved"}, headers=headers
+        f"/api/admin/inquiries/{inquiry_id}",
+        json={"status": "Approved", "owner_founder": ""},
+        headers=headers,
     )
     assert approved.status_code == 200
     contacted = client.patch(
@@ -92,12 +103,13 @@ def test_admin_frontend_route_compatibility(client, monkeypatch):
 
     follow_up = client.post(
         f"/api/admin/inquiries/{inquiry_id}/follow-ups",
-        json={"message": "Call the client next week", "channel": "phone"},
+        json={"message": "Call the client next week", "channel": "phone", "scheduled_at": ""},
         headers=headers,
     )
     assert follow_up.status_code == 201
     assert follow_up.json()["note"] == "Call the client next week"
     assert follow_up.json()["created_by"] == "abhayp.asvatech@gmail.com"
+    assert follow_up.json()["created_by_name"] == "Abhay Rajesh Patle"
 
     retried = client.post(
         f"/api/admin/inquiries/{inquiry_id}/alerts/email/retry", headers=headers
@@ -107,12 +119,23 @@ def test_admin_frontend_route_compatibility(client, monkeypatch):
 
     converted = client.post(
         f"/api/admin/inquiries/{inquiry_id}/convert",
-        json={"owner_founder": "abhayp.asvatech@gmail.com"},
+        json={"owner_founder": "", "start_date": "", "target_end_date": ""},
         headers=headers,
     )
     assert converted.status_code == 201
     assert converted.json()["inquiry"]["status"] == "accepted"
     assert converted.json()["project"]["inquiry_id"] == inquiry_id
+    assert converted.json()["project"]["owner_founder"] == "abhayp.asvatech@gmail.com"
+
+    follow_up_audit = next(
+        event
+        for event in client.get("/api/admin/audit-logs", headers=headers).json()
+        if event["action"] == "inquiry.follow_up_created"
+    )
+    assert follow_up_audit["actor_founder"] == "abhayp.asvatech@gmail.com"
+    assert follow_up_audit["actor_name"] == follow_up_audit["user_name"] == "Abhay Rajesh Patle"
+    assert datetime.fromisoformat(follow_up_audit["timestamp"])
+    assert follow_up_audit["created_at"] == follow_up_audit["timestamp"]
 
     assigned_project = client.post(
         "/api/admin/projects",
@@ -121,6 +144,20 @@ def test_admin_frontend_route_compatibility(client, monkeypatch):
     )
     assert assigned_project.status_code == 201
     assert assigned_project.json()["owner_founder"] == "vedant.asvatech@gmail.com"
+    unassigned = client.patch(
+        f"/api/admin/projects/{assigned_project.json()['id']}",
+        json={"owner_founder": ""},
+        headers=headers,
+    )
+    assert unassigned.status_code == 200
+    assert unassigned.json()["owner_founder"] == "vedant.asvatech@gmail.com"
+    default_assigned = client.post(
+        "/api/admin/projects",
+        json={"name": "Default Assigned Project", "owner_founder": ""},
+        headers=headers,
+    )
+    assert default_assigned.status_code == 201
+    assert default_assigned.json()["owner_founder"] == "abhayp.asvatech@gmail.com"
 
     profile = client.patch(
         "/api/admin/settings/profile", json={"full_name": "Founder Profile Updated"}, headers=headers
@@ -1020,3 +1057,170 @@ def test_unconfigured_inquiry_email_failure_is_persisted_without_rejecting(clien
     persisted = next(item for item in store.INQUIRIES_STORE if item["id"] == inquiry["id"])
     assert persisted["notifications"]["email"]["status"] == "failed"
     assert "SMTP_HOST and SMTP_FROM_EMAIL" in persisted["notifications"]["email"]["error_message"]
+
+
+def test_full_project_payload_normalization_persistence_and_audit_actor(client, monkeypatch):
+    monkeypatch.setattr(inquiry_router, "_dispatch_email", lambda inquiry: None)
+    monkeypatch.setattr(inquiry_router, "_dispatch_whatsapp", lambda inquiry: None)
+    combined_login = client.post(
+        "/api/auth/login",
+        json={
+            "email": "  Abhay Rajesh Patle (ABHAYP.ASVATECH@GMAIL.COM)  ",
+            "password": "Mission#2030",
+        },
+    )
+    assert combined_login.status_code == 200
+    headers = _founder_headers(client)
+
+    inquiry_response = client.post(
+        "/api/inquiries",
+        json={
+            "full_name": "  Dashboard Client  ",
+            "email": " CLIENT@EXAMPLE.COM ",
+            "phone": "",
+            "subject": "  Product design  ",
+            "project_description": "   ",
+        },
+    )
+    assert inquiry_response.status_code == 201
+    inquiry = inquiry_response.json()
+    assert inquiry["email"] == "client@example.com"
+    assert inquiry["phone"] is None
+    assert inquiry["description"] == ""
+    assert __import__("re").fullmatch(r"ASVA-[A-F0-9]{4}", inquiry["reference_code"])
+
+    phone_only = client.post(
+        "/api/inquiries",
+        json={
+            "name": "Phone Only Client",
+            "email": "",
+            "contact": "+1 415 555 0132",
+            "subject": "Consultation",
+            "description": None,
+        },
+    )
+    assert phone_only.status_code == 201
+    assert phone_only.json()["email"] is None
+    assert phone_only.json()["phone"] == "+1 415 555 0132"
+    phone_only_saved = next(row for row in store.INQUIRIES_STORE if row["id"] == phone_only.json()["id"])
+    assert phone_only_saved["notifications"]["email"]["status"] == "skipped"
+    no_contact = client.post(
+        "/api/inquiries",
+        json={"name": "No Contact Client", "email": "", "phone": "", "subject": "Consultation"},
+    )
+    assert no_contact.status_code == 422
+    new_status = client.patch(
+        f"/api/admin/inquiries/{phone_only.json()['id']}/status",
+        json={"status": " New "},
+        headers=headers,
+    )
+    assert new_status.status_code == 200
+    assert new_status.json()["status"] == "new"
+
+    approved = client.patch(
+        f"/api/admin/inquiries/{inquiry['id']}/status",
+        json={"status": "  Approved  "},
+        headers=headers,
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    follow_up = client.post(
+        f"/api/admin/inquiries/{inquiry['id']}/follow-ups",
+        json={"note": "  Confirm scope  "},
+        headers=headers,
+    )
+    assert follow_up.status_code == 201
+    assert follow_up.json()["created_by_name"] == "Abhay Rajesh Patle"
+
+    created = client.post(
+        "/api/admin/projects",
+        json={
+            "project_name": "  Dashboard Project  ",
+            "client_name": "  Dashboard Client  ",
+            "client_email": " CLIENT@EXAMPLE.COM ",
+            "assigned_founder": "Shubham Sharnagate (SHUBHAM.ASVATECH@GMAIL.COM)",
+            "lifecycle_stage": " In Progress ",
+            "start_date": "2026-12-01",
+            "target_end_date": "2027-02-01",
+            "agreed_amount": 1200,
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    project = created.json()
+    assert project["name"] == "Dashboard Project"
+    assert project["client_name"] == "Dashboard Client"
+    assert project["client_email"] == "client@example.com"
+    assert project["owner_founder"] == "shubham.asvatech@gmail.com"
+    assert project["owner"] == "Shubham Sharnagate"
+    assert project["status"] == "in_progress"
+    assert project["progress"] == 10
+    assert project["pending_amount"] == 1200
+
+    updated = client.patch(
+        f"/api/admin/projects/{project['id']}",
+        json={
+            "client_name": "Updated Client",
+            "owner": "Aniket Patil",
+            "stage": "Completed",
+            "target_end_date": "2027-03-01",
+            "agreed_amount": 1800,
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["client_name"] == "Updated Client"
+    assert updated.json()["owner_founder"] == "mraniketpatil64@gmail.com"
+    assert updated.json()["owner"] == "Aniket Patil"
+    assert updated.json()["status"] == "completed"
+    assert updated.json()["progress"] == 100
+    assert updated.json()["pending_amount"] == 1800
+
+    payment = client.post(
+        f"/api/admin/projects/{project['id']}/payments",
+        json={"amount": 350, "payment_date": "2026-12-04", "mode": "bank transfer"},
+        headers=headers,
+    )
+    assert payment.status_code == 201
+    assert payment.json()["project"]["received_amount"] == 350
+    assert payment.json()["project"]["pending_amount"] == 1450
+    assert client.get(f"/api/admin/projects/{project['id']}", headers=headers).json()["payments"][0]["amount"] == 350
+    assert store.reload_stores() is True
+    persisted = next(row for row in store.PROJECTS_STORE if row["id"] == project["id"])
+    assert persisted["owner_founder"] == "mraniketpatil64@gmail.com"
+    assert persisted["pending_amount"] == 1450
+
+    phone_only_proposal = client.post(
+        "/api/proposals",
+        json={
+            "name": "Phone Only Pipeline Lead",
+            "email": "",
+            "whatsapp": "+1 415 555 0132",
+            "subject": "Consultation",
+            "project_description": None,
+        },
+    )
+    assert phone_only_proposal.status_code == 201
+    assert phone_only_proposal.json()["email"] is None
+
+    member = client.post(
+        "/api/admin/team",
+        json={
+            "name": "Contact Optional Member",
+            "founder_role": "Advisor",
+            "role": "Advisor",
+            "email": "",
+        },
+        headers=headers,
+    )
+    assert member.status_code == 201
+    assert member.json()["email"] is None
+
+    logs = client.get("/api/admin/audit-logs", headers=headers).json()
+    follow_up_log = next(
+        entry for entry in logs
+        if entry["action"] == "inquiry.follow_up_created" and entry["entity_id"] == str(inquiry["id"])
+    )
+    assert follow_up_log["actor"] == follow_up_log["actor_name"] == "Abhay Rajesh Patle"
+    assert follow_up_log["timestamp"] == follow_up_log["created_at"]
+    assert datetime.fromisoformat(follow_up_log["timestamp"])

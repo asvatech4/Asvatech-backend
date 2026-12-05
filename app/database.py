@@ -1,7 +1,7 @@
 from threading import RLock
 from pathlib import Path
 
-from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine, make_url
+from sqlalchemy import Column, Integer, MetaData, String, Table, Text, create_engine, inspect, make_url, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
@@ -19,6 +19,7 @@ audit_logs = Table(
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("actor_founder", String(320), nullable=False),
+    Column("actor_name", String(320), nullable=False, default=""),
     Column("action", String(80), nullable=False),
     Column("entity_type", String(80), nullable=False),
     Column("entity_id", String(120), nullable=False),
@@ -55,6 +56,10 @@ def get_engine() -> Engine:
             engine = create_engine(normalized_url, **engine_options)
             # SQLAlchemy Core metadata is the schema source for this snapshot store.
             metadata.create_all(engine)
+            audit_columns = {column["name"] for column in inspect(engine).get_columns("audit_logs")}
+            if "actor_name" not in audit_columns:
+                with engine.begin() as connection:
+                    connection.execute(text("ALTER TABLE audit_logs ADD COLUMN actor_name VARCHAR(320) NOT NULL DEFAULT ''"))
             _engines[url] = engine
         return engine
 

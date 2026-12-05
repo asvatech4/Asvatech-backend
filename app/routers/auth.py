@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from datetime import timedelta
 import hmac
 import logging
 
 from app.config import settings
+from app.email_utils import normalize_email_input
 from app.seed_real import FOUNDER_EMAILS
 from app.store import OTP_STORE, USERS_STORE, record_audit, save_stores
 from app.security import (
@@ -22,34 +23,41 @@ legacy_router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
 
 
-class RegisterRequest(BaseModel):
+class _NormalizedEmailModel(BaseModel):
+    @field_validator("email", mode="before", check_fields=False)
+    @classmethod
+    def normalize_email(cls, value):
+        return normalize_email_input(value)
+
+
+class RegisterRequest(_NormalizedEmailModel):
     full_name: str = Field(min_length=2)
     email: EmailStr
     password: str = Field(min_length=6)
     workspace: str | None = None
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(_NormalizedEmailModel):
     email: EmailStr
     password: str
 
 
-class OtpVerifyRequest(BaseModel):
+class OtpVerifyRequest(_NormalizedEmailModel):
     email: EmailStr
     otp: str = Field(min_length=4, max_length=8)
     purpose: str | None = "register"
 
 
-class OtpResendRequest(BaseModel):
+class OtpResendRequest(_NormalizedEmailModel):
     email: EmailStr
     purpose: str | None = "register"
 
 
-class ForgotPasswordRequest(BaseModel):
+class ForgotPasswordRequest(_NormalizedEmailModel):
     email: EmailStr
 
 
-class ResetPasswordRequest(BaseModel):
+class ResetPasswordRequest(_NormalizedEmailModel):
     email: EmailStr
     otp: str = Field(min_length=4, max_length=8)
     new_password: str = Field(min_length=6)
@@ -64,18 +72,19 @@ def _expose_otp() -> bool:
 
 
 def _otp_key(email: str, purpose: str) -> str:
-    return f"{email.lower()}:{purpose}"
+    return f"{email.strip().lower()}:{purpose}"
 
 
 def _account_type(email: str, user: dict | None = None) -> str:
     if user is not None:
-        return user.get("account_type", "founder" if email.lower() in FOUNDER_EMAILS else "client")
-    return "founder" if email.lower() in FOUNDER_EMAILS else "client"
+        return user.get("account_type", "founder" if email.strip().lower() in FOUNDER_EMAILS else "client")
+    return "founder" if email.strip().lower() in FOUNDER_EMAILS else "client"
 
 
 def _founder_account(email: str) -> dict | None:
-    user = USERS_STORE.get(email.lower())
-    if email.lower() not in FOUNDER_EMAILS or (user is not None and user.get("account_type") != "founder"):
+    normalized = email.strip().lower()
+    user = USERS_STORE.get(normalized)
+    if normalized not in FOUNDER_EMAILS or (user is not None and user.get("account_type") != "founder"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This auth flow is restricted to AsvaTech founders")
     return user
 
@@ -134,7 +143,7 @@ def _current_user_from_header(authorization: str | None) -> dict:
 
 def require_founder(authorization: str | None = Header(default=None)) -> dict:
     user = _current_user_from_header(authorization)
-    if user["email"].lower() not in FOUNDER_EMAILS or user.get("account_type") != "founder":
+    if user["email"].strip().lower() not in FOUNDER_EMAILS or user.get("account_type") != "founder":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Founder access restricted to AsvaTech team")
     return user
 

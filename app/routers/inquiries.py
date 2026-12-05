@@ -1,7 +1,6 @@
 import hashlib
 import json
 import logging
-import re
 import smtplib
 import threading
 import time
@@ -12,12 +11,14 @@ from secrets import token_hex
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response, status
-from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator
+from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.config import settings
+from app.contact_utils import normalize_contact_phone
 from app.seed_real import COMPANY_INFO
 from app.store import IDEMPOTENCY_STORE, INQUIRIES_STORE, save_stores
 from app import store
+from app.email_utils import normalize_email_input
 from app.validation import CleanStr
 
 router = APIRouter(prefix="/api", tags=["Client Inquiries"])
@@ -30,16 +31,16 @@ _RATE_WINDOW_SECONDS = 60
 
 class InquiryCreate(BaseModel):
     name: CleanStr = Field(min_length=2, max_length=120, validation_alias=AliasChoices("name", "full_name"))
-    email: EmailStr = Field(validation_alias=AliasChoices("email", "work_email"))
-    phone: CleanStr = Field(
-        min_length=6,
+    email: EmailStr | None = Field(default=None, validation_alias=AliasChoices("email", "work_email"))
+    phone: CleanStr | None = Field(
+        default=None,
         max_length=30,
-        validation_alias=AliasChoices("phone", "whatsapp", "whatsapp_number"),
+        validation_alias=AliasChoices("phone", "whatsapp", "whatsapp_number", "contact"),
     )
     service_category: CleanStr = Field(
         min_length=2,
         max_length=120,
-        validation_alias=AliasChoices("service_category", "project_type"),
+        validation_alias=AliasChoices("service_category", "project_type", "subject"),
     )
     budget_range: CleanStr | None = Field(
         default=None,
@@ -59,19 +60,21 @@ class InquiryCreate(BaseModel):
         validation_alias=AliasChoices("timeline", "preferred_timeline"),
     )
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_inquiry_email(cls, value):
+        return normalize_email_input(value)
+
     @field_validator("phone")
     @classmethod
-    def normalize_whatsapp_number(cls, value: str) -> str:
-        if not re.fullmatch(r"\+?[0-9\s().-]+", value):
-            raise ValueError("Enter a valid WhatsApp phone number")
-        digits = re.sub(r"\D", "", value)
-        if len(digits) == 10 and digits[0] in "6789":
-            return f"+91 {digits}"
-        if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
-            return f"+91 {digits[2:]}"
-        if value.startswith("+") and 8 <= len(digits) <= 15:
-            return value
-        raise ValueError("Enter a valid WhatsApp phone number")
+    def normalize_whatsapp_number(cls, value: str | None) -> str | None:
+        return normalize_contact_phone(value)
+
+    @model_validator(mode="after")
+    def require_contact_method(self):
+        if not self.email and not self.phone:
+            raise ValueError("Provide a valid email address or phone number")
+        return self
 
 
 def reset_inquiry_rate_limiter() -> None:
@@ -108,8 +111,8 @@ def _dispatch_email(inquiry: dict) -> None:
     message.set_content(
         f"Reference: {inquiry['reference_code']}\n"
         f"Name: {inquiry['name']}\n"
-        f"Email: {inquiry['email']}\n"
-        f"Phone / WhatsApp: {inquiry['phone']}\n"
+        f"Email: {inquiry.get('email') or 'Not provided'}\n"
+        f"Phone / WhatsApp: {inquiry.get('phone') or 'Not provided'}\n"
         f"Project type: {inquiry['service_category']}\n"
         f"Preferred timeline: {inquiry.get('timeline') or 'Not specified'}\n"
         f"Budget: {inquiry.get('budget_range') or 'Not specified'}\n"
@@ -148,6 +151,12 @@ def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None =
         if channels is not None and channel not in channels:
             continue
         delivery = inquiry["notifications"][channel]
+        if (channel == "email" and not inquiry.get("email")) or (channel == "whatsapp" and not inquiry.get("phone")):
+            delivery.update({"status": "skipped", "error_message": None})
+            delivery["updated_at"] = datetime.now(timezone.utc).isoformat()
+            inquiry["updated_at"] = delivery["updated_at"]
+            save_stores()
+            continue
         try:
             dispatcher(inquiry)
             delivery.update({"status": "sent", "error_message": None})
@@ -159,6 +168,7 @@ def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None =
         save_stores()
 
 
+@router.post("/contact", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 @router.post("/inquiries", status_code=status.HTTP_201_CREATED)
 def create_inquiry(
     payload: InquiryCreate,
@@ -170,7 +180,7 @@ def create_inquiry(
     payload_dict = payload.model_dump(mode="json")
     payload_dict.update({
         "full_name": payload.name,
-        "work_email": str(payload.email),
+        "work_email": str(payload.email) if payload.email else None,
         "whatsapp_number": payload.phone,
         "description": payload.brief,
         "project_description": payload.brief,
@@ -197,10 +207,18 @@ def create_inquiry(
 
         client_ip = request.client.host if request.client else "unknown"
         _check_rate_limit(client_ip)
-        reference_codes = {item["reference_code"] for item in INQUIRIES_STORE}
-        reference_codes.update(str(item.get("reference_code", "")) for item in store.PROPOSALS_STORE)
+        reference_codes = {
+            str(item.get("reference_code", "")).strip().upper()
+            for item in INQUIRIES_STORE
+            if isinstance(item, dict)
+        }
+        reference_codes.update(
+            str(item.get("reference_code", "")).strip().upper()
+            for item in store.PROPOSALS_STORE
+            if isinstance(item, dict)
+        )
         reference_code = f"ASVA-{token_hex(2).upper()}"
-        while reference_code in reference_codes:
+        while reference_code.upper() in reference_codes:
             reference_code = f"ASVA-{token_hex(2).upper()}"
         now = datetime.now(timezone.utc).isoformat()
         inquiry = {

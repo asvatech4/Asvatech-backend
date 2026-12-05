@@ -2,9 +2,10 @@ from datetime import date, datetime, timezone
 from math import isfinite
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app import store
+from app.email_utils import normalize_email_input
 from app.routers.auth import ProfileUpdateRequest, require_founder, update_me
 from app.seed_real import FOUNDER_EMAILS, REAL_TEAM
 from app.store import (
@@ -22,13 +23,28 @@ router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
 
 class InquiryStatusUpdate(BaseModel):
-    status: CleanStr = Field(pattern="^(approved|contacted|accepted|cancelled)$")
+    status: CleanStr = Field(pattern="^(new|approved|contacted|accepted|cancelled)$")
     owner_founder: EmailStr | None = Field(
         default=None,
         validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
     )
     start_date: date | None = None
     target_end_date: date | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_inquiry_status(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("owner_founder", mode="before")
+    @classmethod
+    def blank_owner_is_unassigned(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("start_date", "target_end_date", mode="before")
+    @classmethod
+    def blank_dates_are_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
 
 class InquiryFollowUpCreate(BaseModel):
@@ -41,6 +57,11 @@ class InquiryFollowUpCreate(BaseModel):
     channel: CleanStr | None = Field(default=None, max_length=40)
     model_config = ConfigDict(extra="allow")
 
+    @field_validator("scheduled_at", mode="before")
+    @classmethod
+    def blank_schedule_is_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
 
 class InquiryConvertRequest(BaseModel):
     owner_founder: EmailStr | None = Field(
@@ -50,28 +71,116 @@ class InquiryConvertRequest(BaseModel):
     start_date: date | None = None
     target_end_date: date | None = None
 
+    @field_validator("owner_founder", mode="before")
+    @classmethod
+    def blank_owner_is_unassigned(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("start_date", "target_end_date", mode="before")
+    @classmethod
+    def blank_dates_are_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
 
 class AdminProjectCreate(BaseModel):
-    name: CleanStr = Field(min_length=2, max_length=160)
-    owner_founder: EmailStr = Field(
-        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+    name: CleanStr = Field(
+        min_length=2,
+        max_length=160,
+        validation_alias=AliasChoices("name", "project_name"),
     )
-    status: CleanStr = Field(default="beginning", pattern="^beginning$")
+    client_name: CleanStr | None = Field(
+        default=None,
+        min_length=2,
+        max_length=120,
+        validation_alias=AliasChoices("client_name", "customer_name"),
+    )
+    client_email: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("client_email", "client_work_email"),
+    )
+    owner_founder: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder", "owner"),
+    )
+    status: CleanStr = Field(
+        default="beginning",
+        pattern="^(beginning|in_progress|completed)$",
+        validation_alias=AliasChoices("status", "stage", "lifecycle_stage"),
+    )
     agreed_amount: float = Field(default=0, ge=0)
     start_date: date | None = None
     target_end_date: date | None = None
 
+    @field_validator("owner_founder", mode="before")
+    @classmethod
+    def blank_owner_is_unassigned(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("client_email", mode="before")
+    @classmethod
+    def normalize_client_email(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_project_status(cls, value):
+        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
+
+    @field_validator("start_date", "target_end_date", mode="before")
+    @classmethod
+    def blank_dates_are_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
 
 class AdminProjectUpdate(BaseModel):
-    name: CleanStr | None = Field(default=None, min_length=2, max_length=160)
+    name: CleanStr | None = Field(
+        default=None,
+        min_length=2,
+        max_length=160,
+        validation_alias=AliasChoices("name", "project_name"),
+    )
+    client_name: CleanStr | None = Field(
+        default=None,
+        min_length=2,
+        max_length=120,
+        validation_alias=AliasChoices("client_name", "customer_name"),
+    )
+    client_email: EmailStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("client_email", "client_work_email"),
+    )
     owner_founder: EmailStr | None = Field(
         default=None,
-        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
+        validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder", "owner"),
     )
-    status: CleanStr | None = Field(default=None, pattern="^(beginning|in_progress|completed)$")
+    status: CleanStr | None = Field(
+        default=None,
+        pattern="^(beginning|in_progress|completed)$",
+        validation_alias=AliasChoices("status", "stage", "lifecycle_stage"),
+    )
     agreed_amount: float | None = Field(default=None, ge=0)
     start_date: date | None = None
     target_end_date: date | None = None
+
+    @field_validator("owner_founder", mode="before")
+    @classmethod
+    def blank_owner_is_unassigned(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("client_email", mode="before")
+    @classmethod
+    def normalize_client_email(cls, value):
+        return normalize_email_input(value)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_project_status(cls, value):
+        return value.strip().lower().replace(" ", "_").replace("-", "_") if isinstance(value, str) else value
+
+    @field_validator("start_date", "target_end_date", mode="before")
+    @classmethod
+    def blank_dates_are_unset(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
 
 
 class ProjectPaymentCreate(BaseModel):
@@ -86,11 +195,16 @@ class TeamCreate(BaseModel):
     founder_role: CleanStr = Field(min_length=2, max_length=120)
     responsibilities: list[CleanStr] = Field(default_factory=list)
     role: CleanStr = Field(min_length=2, max_length=160)
-    email: EmailStr
+    email: EmailStr | None = None
     linkedin: CleanStr = ""
     github: CleanStr = ""
     portfolio: CleanStr = ""
     skills: list[CleanStr] = Field(default_factory=list)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_team_email(cls, value):
+        return normalize_email_input(value)
 
 
 class TeamUpdate(BaseModel):
@@ -104,12 +218,26 @@ class TeamUpdate(BaseModel):
     portfolio: CleanStr | None = None
     skills: list[CleanStr] | None = None
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_team_email(cls, value):
+        return normalize_email_input(value)
+
 
 def _validate_owner(email: str) -> str:
-    normalized = email.lower()
+    normalized = email.strip().lower()
     if normalized not in FOUNDER_EMAILS:
         raise HTTPException(status_code=422, detail="Project owner must be an AsvaTech founder")
     return normalized
+
+
+def _owner_name(email: str) -> str:
+    normalized = email.strip().lower()
+    return next(
+        (str(founder["name"]).strip() for founder in REAL_TEAM
+         if str(founder.get("email") or "").strip().lower() == normalized),
+        normalized,
+    )
 
 
 def _project(project_id: int) -> dict:
@@ -166,6 +294,18 @@ def _optional_text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _iso_timestamp(value: object) -> str:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.isoformat()
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _inquiry_records(value: object) -> list[dict]:
     records = []
     for raw in _records(value):
@@ -174,7 +314,7 @@ def _inquiry_records(value: object) -> list[dict]:
         if record_id <= 0:
             continue
         name = _text(item.get("name")) or _text(item.get("full_name"))
-        email = _text(item.get("email")) or _text(item.get("work_email"))
+        email = (_text(item.get("email")) or _text(item.get("work_email"))).strip().lower()
         phone = _text(item.get("phone")) or _text(item.get("whatsapp")) or _text(item.get("whatsapp_number"))
         project_type = _text(item.get("service_category")) or _text(item.get("project_type"))
         brief = item.get("brief", item.get("description", item.get("project_description", item.get("message", ""))))
@@ -187,7 +327,7 @@ def _inquiry_records(value: object) -> list[dict]:
             delivery = delivery if isinstance(delivery, dict) else {}
             delivery_status = delivery.get("status")
             clean_notifications[channel] = {
-                "status": delivery_status if isinstance(delivery_status, str) and delivery_status in {"queued", "sent", "failed"} else "queued",
+            "status": delivery_status if isinstance(delivery_status, str) and delivery_status in {"queued", "sent", "failed", "skipped"} else "queued",
                 "error_message": str(delivery["error_message"]) if delivery.get("error_message") else None,
                 "updated_at": _text(delivery.get("updated_at")),
             }
@@ -230,7 +370,10 @@ def _project_records(value: object) -> list[dict]:
             **item,
             "id": record_id,
             "name": _text(item.get("name")),
-            "owner_founder": _text(item.get("owner_founder")),
+            "owner_founder": _text(item.get("owner_founder")).strip().lower(),
+            "owner": _text(item.get("owner")),
+            "client_name": _text(item.get("client_name")),
+            "client_email": _text(item.get("client_email")).strip().lower(),
             "status": project_status if isinstance(project_status, str) and project_status in {"beginning", "in_progress", "completed"} else "beginning",
             "progress": min(max(_safe_int(item.get("progress")), 0), 100),
             "agreed_amount": _amount(item.get("agreed_amount")),
@@ -250,14 +393,21 @@ def _audit_records(value: object) -> list[dict]:
         if event_id <= 0:
             continue
         details = item.get("details")
+        actor_founder = _text(item.get("actor_founder"))
+        actor_name = _text(item.get("actor_name")) or _text(item.get("user_name")) or actor_founder or "System"
+        timestamp = _iso_timestamp(item.get("timestamp") or item.get("created_at"))
         events.append({
             **item,
             "id": event_id,
-            "actor_founder": _text(item.get("actor_founder")),
+            "actor_founder": actor_founder,
+            "actor_name": actor_name,
+            "actor": actor_name,
+            "user_name": actor_name,
             "action": _text(item.get("action")),
             "entity_type": _text(item.get("entity_type")),
             "entity_id": _text(item.get("entity_id")),
-            "timestamp": _text(item.get("timestamp")),
+            "timestamp": timestamp,
+            "created_at": timestamp,
             "details": details if isinstance(details, dict) else {},
         })
     return events
@@ -279,7 +429,7 @@ def list_founders(actor: dict = Depends(require_founder)):
         {
             "name": founder.get("name") or "",
             "full_name": founder.get("name") or "",
-            "email": str(founder.get("email") or "").lower(),
+            "email": str(founder.get("email") or "").strip().lower(),
             "founder_role": founder.get("founder_role") or "",
             "role": founder.get("role") or "",
         }
@@ -302,6 +452,8 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
         "cancelled": set(),
     }
     next_status = payload.status
+    if next_status == inquiry.get("status"):
+        return inquiry
     if next_status not in allowed.get(inquiry["status"], set()):
         raise HTTPException(status_code=409, detail=f"Invalid inquiry transition: {inquiry['status']} -> {next_status}")
 
@@ -356,6 +508,7 @@ def create_inquiry_follow_up(
         "id": len(inquiry.setdefault("follow_ups", [])) + 1,
         "created_at": now,
         "created_by": actor["email"],
+        "created_by_name": actor.get("full_name") or actor["email"],
     }
     inquiry["follow_ups"].append(follow_up)
     inquiry["updated_at"] = now
@@ -465,11 +618,13 @@ def list_projects(actor: dict = Depends(require_founder)):
 def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
     now = datetime.now(timezone.utc).isoformat()
     project_data = payload.model_dump(mode="json")
-    project_data["owner_founder"] = _validate_owner(str(project_data["owner_founder"]))
+    project_data["owner_founder"] = _validate_owner(str(project_data.get("owner_founder") or actor["email"]))
+    project_data["owner"] = _owner_name(project_data["owner_founder"])
+    progress_by_status = {"beginning": 0, "in_progress": 10, "completed": 100}
     project = {
         "id": store.NEXT_PROJECT_ID,
         **project_data,
-        "progress": 0,
+        "progress": progress_by_status[payload.status],
         "received_amount": 0.0,
         "pending_amount": payload.agreed_amount,
         "accepted_at": now,
@@ -492,17 +647,27 @@ def get_project(project_id: int, actor: dict = Depends(require_founder)):
 @router.patch("/projects/{project_id}")
 def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = Depends(require_founder)):
     project = _project(project_id)
-    changes = payload.model_dump(mode="json", exclude_unset=True)
+    changes = payload.model_dump(mode="json", exclude_unset=True, exclude_none=True)
     if changes.get("owner_founder"):
         changes["owner_founder"] = _validate_owner(str(changes["owner_founder"]))
+        changes["owner"] = _owner_name(changes["owner_founder"])
     if "status" in changes:
         valid = {"beginning": {"in_progress"}, "in_progress": {"completed"}, "completed": set()}
         if changes["status"] != project["status"] and changes["status"] not in valid.get(project["status"], set()):
             raise HTTPException(status_code=409, detail=f"Invalid project transition: {project['status']} -> {changes['status']}")
+        if changes["status"] == "completed":
+            changes["progress"] = 100
+        elif changes["status"] == "in_progress":
+            changes["progress"] = max(_safe_int(project.get("progress")), 10)
+        elif changes["status"] == "beginning":
+            changes["progress"] = 0
     old = {key: project.get(key) for key in changes}
     project.update(changes)
     project["updated_at"] = datetime.now(timezone.utc).isoformat()
-    project["pending_amount"] = max(float(project.get("agreed_amount", 0)) - float(project.get("received_amount", 0)), 0)
+    project["pending_amount"] = max(
+        _amount(project.get("agreed_amount")) - _amount(project.get("received_amount")),
+        0,
+    )
     save_stores()
     _audit(actor, "project.updated", "project", project_id, {"before": old, "after": changes})
     return project
@@ -535,7 +700,11 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
     store.NEXT_PAYMENT_ID += 1
     save_stores()
     _audit(actor, "project.payment_recorded", "project_payment", payment["id"], {"project_id": project_id, "amount": payload.amount})
-    return {**payment, "project_financials": {key: project[key] for key in ("agreed_amount", "received_amount", "pending_amount")}}
+    return {
+        **payment,
+        "project_financials": {key: project[key] for key in ("agreed_amount", "received_amount", "pending_amount")},
+        "project": project,
+    }
 
 
 @router.get("/projects/{project_id}/payments")
