@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from math import isfinite
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app import store
@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
 
 class InquiryStatusUpdate(BaseModel):
-    status: CleanStr = Field(pattern="^(new|approved|contacted|accepted|cancelled)$")
+    status: CleanStr = Field(pattern="^(new|approved|contacted|accepted|rejected|cancelled)$")
     owner_founder: EmailStr | None = Field(
         default=None,
         validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
@@ -416,7 +416,7 @@ def _inquiry_records(value: object) -> list[dict]:
             "budget": _optional_text(item.get("budget", item.get("budget_range"))),
             "timeline": _optional_text(item.get("timeline", item.get("preferred_timeline"))),
             "preferred_timeline": _optional_text(item.get("preferred_timeline", item.get("timeline"))),
-            "status": status_value if isinstance(status_value, str) and status_value in {"new", "approved", "contacted", "accepted", "cancelled"} else "new",
+            "status": status_value if isinstance(status_value, str) and status_value in {"new", "approved", "contacted", "accepted", "rejected", "cancelled"} else "new",
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
             "notifications": clean_notifications,
@@ -432,8 +432,12 @@ def _project_records(value: object) -> list[dict]:
             continue
         project_status = normalize_project_lifecycle(item.get("status"))
         agreed_amount = max(_amount(item.get("agreed_amount")), 0)
-        ledger_payments = [payment for payment in PROJECT_PAYMENTS_STORE if payment.get("project_id") == record_id]
-        received_amount = sum(max(_amount(payment.get("amount")), 0) for payment in ledger_payments)
+        ledger_payments = [payment for payment in PROJECT_PAYMENTS_STORE if _safe_int(payment.get("project_id")) == record_id]
+        received_amount = (
+            sum(max(_amount(payment.get("amount")), 0) for payment in ledger_payments)
+            if ledger_payments
+            else max(_amount(item.get("received_amount")), 0)
+        )
         raw_owner = (
             item.get("owner_founder")
             or item.get("founder_email")
@@ -456,6 +460,7 @@ def _project_records(value: object) -> list[dict]:
             "agreed_amount": agreed_amount,
             "received_amount": received_amount,
             "pending_amount": max(agreed_amount - received_amount, 0),
+            "payment_percentage": round(received_amount / agreed_amount * 100, 2) if agreed_amount else 0,
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
         }
@@ -530,24 +535,29 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
     allowed = {
-        "new": {"approved", "cancelled"},
-        "approved": {"contacted", "cancelled"},
-        "contacted": {"accepted", "cancelled"},
+        "new": {"approved", "accepted", "rejected", "cancelled"},
+        "approved": {"contacted", "accepted", "rejected", "cancelled"},
+        "contacted": {"accepted", "rejected", "cancelled"},
         "accepted": set(),
+        "rejected": set(),
         "cancelled": set(),
     }
     next_status = payload.status
     if next_status == inquiry.get("status"):
         return inquiry
     if next_status not in allowed.get(inquiry["status"], set()):
-        raise HTTPException(status_code=409, detail=f"Invalid inquiry transition: {inquiry['status']} -> {next_status}")
+        available = ", ".join(sorted(allowed.get(inquiry["status"], set()))) or "none (this status is terminal)"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot change inquiry from {inquiry['status']} to {next_status}. Allowed next statuses: {available}.",
+        )
 
-    now = datetime.now(timezone.utc).isoformat()
     old_status = inquiry["status"]
+    owner = _validate_owner(str(payload.owner_founder or actor["email"])) if next_status == "accepted" else None
+    now = datetime.now(timezone.utc).isoformat()
     inquiry["status"] = next_status
     inquiry["updated_at"] = now
     if next_status == "accepted":
-        owner = _validate_owner(str(payload.owner_founder or actor["email"]))
         project = {
             "id": store.NEXT_PROJECT_ID,
             "name": inquiry["service_category"],
@@ -660,7 +670,7 @@ def convert_inquiry(
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
-    if inquiry["status"] in {"accepted", "cancelled"}:
+    if inquiry["status"] in {"accepted", "rejected", "cancelled"}:
         raise HTTPException(status_code=409, detail=f"Inquiry cannot be converted from status: {inquiry['status']}")
     payload = payload or InquiryConvertRequest()
     owner = _validate_owner(str(payload.owner_founder or actor["email"]))
@@ -822,6 +832,7 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
     return {
         **payment,
         **project_financials,
+        "payment_percentage": serialized_project["payment_percentage"],
         "project_financials": project_financials,
         "project": serialized_project,
         "audit_log": audit_log,
@@ -832,6 +843,41 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
 def list_project_payments(project_id: int, actor: dict = Depends(require_founder)):
     _project(project_id)
     return _project_payments(project_id)
+
+
+@router.get("/receipts/{receipt_reference}")
+def get_payment_receipt(
+    receipt_reference: str,
+    download: bool = False,
+    actor: dict = Depends(require_founder),
+):
+    payment = next(
+        (
+            item for item in PROJECT_PAYMENTS_STORE
+            if item.get("receipt_reference") == receipt_reference or item.get("receipt_id") == receipt_reference
+        ),
+        None,
+    )
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment receipt not found")
+    receipt = _json_safe(payment)
+    if not download:
+        return receipt
+    content = (
+        "AsvaTech Payment Receipt\n"
+        f"Receipt reference: {receipt.get('receipt_reference', '')}\n"
+        f"Project ID: {receipt.get('project_id', '')}\n"
+        f"Amount: {receipt.get('amount', '')}\n"
+        f"Date: {receipt.get('payment_date', receipt.get('date', ''))}\n"
+        f"Mode: {receipt.get('mode', '')}\n"
+        f"Received by: {receipt.get('founder_name', receipt.get('founder', ''))}\n"
+        f"Note: {receipt.get('note', '')}\n"
+    )
+    return Response(
+        content=content,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{receipt_reference}.txt"'},
+    )
 
 
 @router.get("/team")
@@ -889,7 +935,7 @@ def dashboard_summary(actor: dict = Depends(require_founder)):
         "inquiries_total": len(inquiries),
         "inquiries_by_status": {
             state: sum(inquiry.get("status") == state for inquiry in inquiries)
-            for state in ("new", "approved", "contacted", "accepted", "cancelled")
+            for state in ("new", "approved", "contacted", "accepted", "rejected", "cancelled")
         },
         "projects_total": len(projects),
         "projects_by_status": {

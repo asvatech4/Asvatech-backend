@@ -8,7 +8,7 @@ import logging
 from app.config import settings
 from app.email_utils import normalize_email_input
 from app.seed_real import FOUNDER_EMAILS
-from app.store import OTP_STORE, USERS_STORE, record_audit, save_stores
+from app.store import OTP_STORE, USERS_STORE, record_audit, reload_stores, save_stores
 from app.security import (
     decode_access_token,
     generate_otp,
@@ -82,6 +82,7 @@ def _account_type(email: str, user: dict | None = None) -> str:
 
 
 def _founder_account(email: str) -> dict | None:
+    reload_stores(sync_seeded_founders=False)
     normalized = email.strip().lower()
     user = USERS_STORE.get(normalized)
     if normalized not in FOUNDER_EMAILS or (user is not None and user.get("account_type") != "founder"):
@@ -128,6 +129,7 @@ def _user_public(user: dict) -> dict:
 
 
 def _current_user_from_header(authorization: str | None) -> dict:
+    reload_stores(sync_seeded_founders=False)
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing or invalid token")
     token = authorization.split(" ", 1)[1].strip()
@@ -167,6 +169,7 @@ def update_me(req: ProfileUpdateRequest, user: dict = Depends(require_founder)):
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 def register(req: RegisterRequest):
+    reload_stores(sync_seeded_founders=False)
     email = req.email.strip().lower()
     if email in USERS_STORE:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
@@ -198,6 +201,7 @@ def register(req: RegisterRequest):
 
 @router.post("/verify-otp")
 def verify_otp(req: OtpVerifyRequest):
+    reload_stores(sync_seeded_founders=False)
     email = req.email.strip().lower()
     purpose = (req.purpose or "register").strip().lower()
     if purpose != "register":
@@ -222,6 +226,7 @@ def verify_otp(req: OtpVerifyRequest):
 
 @router.post("/resend-otp")
 def resend_otp(req: OtpResendRequest):
+    reload_stores(sync_seeded_founders=False)
     email = req.email.strip().lower()
     if email not in USERS_STORE:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")

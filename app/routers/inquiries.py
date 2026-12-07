@@ -192,6 +192,7 @@ def create_inquiry(
     })
     payload_hash = hashlib.sha256(json.dumps(payload_dict, sort_keys=True).encode()).hexdigest()
     with _inquiry_write_lock:
+        store.reload_stores(sync_seeded_founders=False)
         if idempotency_key is not None:
             idempotency_key = idempotency_key.strip()
             if not idempotency_key or len(idempotency_key) > 128:
