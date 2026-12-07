@@ -49,7 +49,7 @@ def get_engine() -> Engine:
             ):
                 Path(parsed_url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
             is_memory_sqlite = normalized_url in {"sqlite://", "sqlite:///:memory:"}
-            connect_args = {"check_same_thread": False} if normalized_url.startswith("sqlite") else {}
+            connect_args = {"check_same_thread": False, "timeout": 30} if normalized_url.startswith("sqlite") else {}
             engine_options = {"pool_pre_ping": True, "connect_args": connect_args}
             if is_memory_sqlite:
                 engine_options["poolclass"] = StaticPool
@@ -58,8 +58,14 @@ def get_engine() -> Engine:
             metadata.create_all(engine)
             audit_columns = {column["name"] for column in inspect(engine).get_columns("audit_logs")}
             if "actor_name" not in audit_columns:
-                with engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE audit_logs ADD COLUMN actor_name VARCHAR(320) NOT NULL DEFAULT ''"))
+                try:
+                    with engine.begin() as connection:
+                        connection.execute(text("ALTER TABLE audit_logs ADD COLUMN actor_name VARCHAR(320) NOT NULL DEFAULT ''"))
+                except Exception:
+                    # Multiple workers may inspect the old schema at startup.
+                    # A raced migration is safe only when the column is now present.
+                    if "actor_name" not in {column["name"] for column in inspect(engine).get_columns("audit_logs")}:
+                        raise
             _engines[url] = engine
         return engine
 

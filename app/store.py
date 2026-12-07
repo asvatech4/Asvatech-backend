@@ -7,6 +7,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from app.config import settings
 from app.database import app_state, audit_logs, get_engine
 from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE, SEEDED_FOUNDER_PASSWORD
 from app.security import hash_password, verify_password
@@ -28,6 +29,7 @@ NEXT_TEAM_ID = 1
 NEXT_PAYMENT_ID = 1
 
 _stores_initialized = False
+_initialized_database_url: str | None = None
 _store_lock = threading.RLock()
 
 
@@ -80,6 +82,52 @@ def _normalize_stored_email(value: object) -> str | None:
     return normalized or None
 
 
+def _recalculate_project_financials() -> bool:
+    payments_by_project: dict[int, float] = {}
+    for payment in PROJECT_PAYMENTS_STORE:
+        try:
+            project_id = int(payment.get("project_id"))
+            amount = float(payment.get("amount", 0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(amount):
+            payments_by_project[project_id] = payments_by_project.get(project_id, 0.0) + max(amount, 0.0)
+
+    changed = False
+    for project in PROJECTS_STORE:
+        try:
+            project_id = int(project.get("id", 0))
+        except (TypeError, ValueError):
+            continue
+        try:
+            agreed_amount = float(project.get("agreed_amount", 0))
+        except (TypeError, ValueError):
+            agreed_amount = 0.0
+        if not math.isfinite(agreed_amount):
+            agreed_amount = 0.0
+        agreed_amount = max(agreed_amount, 0.0)
+        if project_id in payments_by_project:
+            received_amount = payments_by_project[project_id]
+        else:
+            try:
+                received_amount = max(float(project.get("received_amount", 0)), 0.0)
+            except (TypeError, ValueError):
+                received_amount = 0.0
+            if not math.isfinite(received_amount):
+                received_amount = 0.0
+        values = {
+            "agreed_amount": agreed_amount,
+            "received_amount": received_amount,
+            "pending_amount": max(agreed_amount - received_amount, 0.0),
+            "payment_percentage": round(received_amount / agreed_amount * 100, 2) if agreed_amount else 0.0,
+        }
+        for key, value in values.items():
+            if project.get(key) != value:
+                project[key] = value
+                changed = True
+    return changed
+
+
 def _state_payload() -> dict:
     return {
         "users": USERS_STORE,
@@ -101,6 +149,7 @@ def _state_payload() -> dict:
 
 def save_stores() -> None:
     with _store_lock:
+        _recalculate_project_financials()
         payload = json.dumps(
             _json_safe(_state_payload()),
             default=_json_default,
@@ -125,20 +174,22 @@ def save_stores() -> None:
                     connection.execute(insert(app_state).values(id=1, payload=payload))
 
 
-def reload_stores() -> bool:
+def reload_stores(*, sync_seeded_founders: bool = True) -> bool:
     """Reload the durable snapshot, returning False if the database is empty."""
     global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
-    global _stores_initialized
+    global _stores_initialized, _initialized_database_url
     with _store_lock:
         engine = get_engine()
         with engine.connect() as connection:
             row = connection.execute(select(app_state.c.payload).where(app_state.c.id == 1)).first()
         if row is None:
             _stores_initialized = False
+            _initialized_database_url = None
             return False
         payload = json.loads(row.payload)
         if not isinstance(payload, dict):
             _stores_initialized = False
+            _initialized_database_url = None
             return False
         USERS_STORE.clear()
         users = payload.get("users", {})
@@ -213,9 +264,11 @@ def reload_stores() -> bool:
             project.setdefault("agreed_amount", 0.0)
             project.setdefault("received_amount", 0.0)
             project.setdefault("pending_amount", 0.0)
-        founders_changed = _sync_seeded_founders()
+        financials_changed = _recalculate_project_financials()
+        founders_changed = _sync_seeded_founders() if sync_seeded_founders else False
         _stores_initialized = True
-        if founders_changed or email_fields_changed:
+        _initialized_database_url = settings.database_url
+        if founders_changed or email_fields_changed or financials_changed:
             save_stores()
         return True
 
@@ -317,10 +370,12 @@ def record_audit(
 
 def initialize_stores() -> None:
     """Load persisted data on startup, seeding only a new/empty database."""
-    if _stores_initialized:
+    global _stores_initialized, _initialized_database_url
+    if _stores_initialized and _initialized_database_url == settings.database_url:
         if _sync_seeded_founders():
             save_stores()
         return
+    _stores_initialized = False
     if not reload_stores():
         reset_and_seed_stores()
 
@@ -361,7 +416,7 @@ def _sync_seeded_founders() -> bool:
 
 def reset_and_seed_stores() -> None:
     global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
-    global _stores_initialized
+    global _stores_initialized, _initialized_database_url
 
     USERS_STORE.clear()
     OTP_STORE.clear()
@@ -420,4 +475,5 @@ def reset_and_seed_stores() -> None:
         "Vedant S. Kharabe structured QA & operational checklists",
     ])
     _stores_initialized = True
+    _initialized_database_url = settings.database_url
     save_stores()
