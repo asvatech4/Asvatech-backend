@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/admin", tags=["Founder Admin"])
 
 
 class InquiryStatusUpdate(BaseModel):
-    status: CleanStr = Field(pattern="^(new|approved|contacted|accepted|cancelled)$")
+    status: CleanStr = Field(pattern="^(new|approved|contacted|accepted|rejected|cancelled)$")
     owner_founder: EmailStr | None = Field(
         default=None,
         validation_alias=AliasChoices("owner_founder", "founder_email", "assigned_founder"),
@@ -416,7 +416,7 @@ def _inquiry_records(value: object) -> list[dict]:
             "budget": _optional_text(item.get("budget", item.get("budget_range"))),
             "timeline": _optional_text(item.get("timeline", item.get("preferred_timeline"))),
             "preferred_timeline": _optional_text(item.get("preferred_timeline", item.get("timeline"))),
-            "status": status_value if isinstance(status_value, str) and status_value in {"new", "approved", "contacted", "accepted", "cancelled"} else "new",
+            "status": status_value if isinstance(status_value, str) and status_value in {"new", "approved", "contacted", "accepted", "rejected", "cancelled"} else "new",
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
             "notifications": clean_notifications,
@@ -456,6 +456,7 @@ def _project_records(value: object) -> list[dict]:
             "agreed_amount": agreed_amount,
             "received_amount": received_amount,
             "pending_amount": max(agreed_amount - received_amount, 0),
+            "payment_percentage": round(received_amount / agreed_amount * 100, 2) if agreed_amount else 0,
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
         }
@@ -530,24 +531,31 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
     allowed = {
-        "new": {"approved", "cancelled"},
-        "approved": {"contacted", "cancelled"},
-        "contacted": {"accepted", "cancelled"},
+        "new": {"approved", "accepted", "rejected", "cancelled"},
+        "approved": {"contacted", "accepted", "rejected", "cancelled"},
+        "contacted": {"accepted", "rejected", "cancelled"},
         "accepted": set(),
+        "rejected": set(),
         "cancelled": set(),
     }
     next_status = payload.status
     if next_status == inquiry.get("status"):
         return inquiry
     if next_status not in allowed.get(inquiry["status"], set()):
-        raise HTTPException(status_code=409, detail=f"Invalid inquiry transition: {inquiry['status']} -> {next_status}")
+        available = ", ".join(sorted(allowed.get(inquiry["status"], set()))) or "none (this status is terminal)"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot change inquiry from {inquiry['status']} to {next_status}. Allowed next statuses: {available}.",
+        )
 
-    now = datetime.now(timezone.utc).isoformat()
     old_status = inquiry["status"]
+    owner = None
+    if next_status == "accepted":
+        owner = _validate_owner(str(payload.owner_founder or actor["email"]))
+    now = datetime.now(timezone.utc).isoformat()
     inquiry["status"] = next_status
     inquiry["updated_at"] = now
     if next_status == "accepted":
-        owner = _validate_owner(str(payload.owner_founder or actor["email"]))
         project = {
             "id": store.NEXT_PROJECT_ID,
             "name": inquiry["service_category"],
@@ -660,7 +668,7 @@ def convert_inquiry(
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
-    if inquiry["status"] in {"accepted", "cancelled"}:
+    if inquiry["status"] in {"accepted", "rejected", "cancelled"}:
         raise HTTPException(status_code=409, detail=f"Inquiry cannot be converted from status: {inquiry['status']}")
     payload = payload or InquiryConvertRequest()
     owner = _validate_owner(str(payload.owner_founder or actor["email"]))
@@ -822,6 +830,7 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
     return {
         **payment,
         **project_financials,
+        "payment_percentage": serialized_project["payment_percentage"],
         "project_financials": project_financials,
         "project": serialized_project,
         "audit_log": audit_log,
@@ -889,7 +898,7 @@ def dashboard_summary(actor: dict = Depends(require_founder)):
         "inquiries_total": len(inquiries),
         "inquiries_by_status": {
             state: sum(inquiry.get("status") == state for inquiry in inquiries)
-            for state in ("new", "approved", "contacted", "accepted", "cancelled")
+            for state in ("new", "approved", "contacted", "accepted", "rejected", "cancelled")
         },
         "projects_total": len(projects),
         "projects_by_status": {
