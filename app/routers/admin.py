@@ -1,10 +1,13 @@
 from datetime import date, datetime, timezone
+from email.message import EmailMessage
 from math import isfinite
+import smtplib
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app import store
+from app.config import settings
 from app.email_utils import normalize_email_input
 from app.routers.auth import ProfileUpdateRequest, require_founder, update_me
 from app.seed_real import FOUNDER_EMAILS, REAL_TEAM
@@ -105,6 +108,15 @@ class ProjectPaymentCreate(BaseModel):
         if not isfinite(value):
             raise ValueError("Payment amount must be finite")
         return value
+
+
+class ProjectAssignmentResponse(BaseModel):
+    status: CleanStr = Field(pattern="^(accepted|rejected|accept|reject)$")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_assignment_response(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class AdminProjectCreate(BaseModel):
@@ -316,6 +328,62 @@ def _create_payment_record(
     return record
 
 
+def _dispatch_project_assignment_email(project_id: int) -> None:
+    project = next((item for item in PROJECTS_STORE if item.get("id") == project_id), None)
+    if project is None:
+        return
+    notification = project.get("notifications", {}).get("assignment_email", {})
+    try:
+        if not all((settings.smtp_host, settings.smtp_from_email)):
+            raise RuntimeError("Email delivery is not configured (SMTP_HOST and SMTP_FROM_EMAIL are required).")
+        recipients = list(dict.fromkeys(notification.get("payload", {}).get("recipients", [])))
+        if not recipients:
+            notification.update({"status": "skipped", "error_message": "No email recipients are available."})
+        else:
+            message = EmailMessage()
+            message["Subject"] = f"Project assignment: {project.get('name', 'Project')}"
+            message["From"] = settings.smtp_from_email
+            message["To"] = ", ".join(recipients)
+            message.set_content(
+                f"Project: {project.get('name', 'Project')}\n"
+                f"Assigned founder: {project.get('owner_founder', '')}\n"
+                f"Client: {project.get('client_name') or 'Not provided'}\n"
+                f"Assignment status: {project.get('assignment_status', 'pending')}"
+            )
+            with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
+                smtp.starttls()
+                if settings.smtp_username:
+                    smtp.login(settings.smtp_username, settings.smtp_password)
+                smtp.send_message(message, to_addrs=recipients)
+            notification.update({"status": "sent", "error_message": None})
+    except Exception as exc:
+        notification.update({"status": "failed", "error_message": str(exc)[:500]})
+    notification["updated_at"] = datetime.now(timezone.utc).isoformat()
+    project["updated_at"] = notification["updated_at"]
+    save_stores()
+
+
+def _queue_project_assignment_notifications(project: dict) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    recipients = list(dict.fromkeys(["asvatech4@gmail.com", project.get("owner_founder", "")]))
+    recipients = [email for email in recipients if email]
+    project["assignment_status"] = "pending"
+    project["notifications"] = {
+        "assignment_email": {
+            "status": "queued",
+            "error_message": None,
+            "updated_at": now,
+            "payload": {"recipients": recipients, "project_id": project.get("id")},
+        },
+        "assignment_whatsapp": {
+            "status": "skipped",
+            "error_message": "No WhatsApp number is available for the assigned founder.",
+            "updated_at": now,
+            "payload": {"recipients": recipients, "project_id": project.get("id")},
+        },
+    }
+
+
 def _records(value: object) -> list[dict]:
     if not isinstance(value, list):
         return []
@@ -456,6 +524,8 @@ def _project_records(value: object) -> list[dict]:
             "agreed_amount": agreed_amount,
             "received_amount": received_amount,
             "pending_amount": max(agreed_amount - received_amount, 0),
+            "payment_percentage": round(received_amount / agreed_amount * 100, 2) if agreed_amount else 0,
+            "assignment_status": item.get("assignment_status", "pending"),
             "created_at": _text(item.get("created_at")),
             "updated_at": _text(item.get("updated_at")),
         }
@@ -525,7 +595,12 @@ def list_founders(actor: dict = Depends(require_founder)):
 
 @router.patch("/inquiries/{inquiry_id}")
 @router.patch("/inquiries/{inquiry_id}/status")
-def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dict = Depends(require_founder)):
+def transition_inquiry(
+    inquiry_id: int,
+    payload: InquiryStatusUpdate,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
@@ -567,11 +642,13 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
             "created_at": now,
             "updated_at": now,
         }
+        _queue_project_assignment_notifications(project)
         PROJECTS_STORE.append(project)
         inquiry["accepted_at"] = now
         inquiry["project_id"] = project["id"]
         store.NEXT_PROJECT_ID += 1
         save_stores()
+        background_tasks.add_task(_dispatch_project_assignment_email, project["id"])
         _audit(actor, "inquiry.accepted_project_created", "project", project["id"], {"inquiry_id": inquiry_id})
     save_stores()
     _audit(actor, f"inquiry.{next_status}", "inquiry", inquiry_id, {"from": old_status, "to": next_status})
@@ -582,12 +659,14 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
 def create_inquiry_follow_up(
     inquiry_id: int,
     payload: InquiryFollowUpCreate,
+    background_tasks: BackgroundTasks,
     actor: dict = Depends(require_founder),
 ):
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
         raise HTTPException(status_code=404, detail="Inquiry not found")
     now = datetime.now(timezone.utc).isoformat()
+    note = payload.note
     follow_up = {
         **payload.model_dump(mode="json"),
         "id": len(inquiry.setdefault("follow_ups", [])) + 1,
@@ -595,10 +674,27 @@ def create_inquiry_follow_up(
         "created_by": actor["email"],
         "created_by_name": actor.get("full_name") or actor["email"],
     }
+    follow_up_message = f"AsvaTech follow-up for inquiry {inquiry.get('reference_code', inquiry_id)}: {note}"
+    follow_up["notifications"] = {
+        "email": {
+            "status": "queued" if inquiry.get("email") else "skipped",
+            "error_message": None if inquiry.get("email") else "Inquiry has no email address.",
+            "updated_at": now,
+            "payload": {"recipient": inquiry.get("email"), "message": follow_up_message},
+        },
+        "whatsapp": {
+            "status": "queued" if inquiry.get("phone") else "skipped",
+            "error_message": None if inquiry.get("phone") else "Inquiry has no WhatsApp number.",
+            "updated_at": now,
+            "payload": {"recipient": inquiry.get("phone"), "message": follow_up_message},
+        },
+    }
     inquiry["follow_ups"].append(follow_up)
     inquiry["updated_at"] = now
     save_stores()
     _audit(actor, "inquiry.follow_up_created", "inquiry", inquiry_id, {"follow_up_id": follow_up["id"]})
+    from app.routers.inquiries import dispatch_inquiry_follow_up_notifications
+    background_tasks.add_task(dispatch_inquiry_follow_up_notifications, inquiry_id, follow_up["id"])
     return follow_up
 
 
@@ -654,6 +750,7 @@ def retry_inquiry_alert(
 @router.post("/inquiries/{inquiry_id}/convert", status_code=status.HTTP_201_CREATED)
 def convert_inquiry(
     inquiry_id: int,
+    background_tasks: BackgroundTasks,
     payload: InquiryConvertRequest | None = None,
     actor: dict = Depends(require_founder),
 ):
@@ -685,10 +782,12 @@ def convert_inquiry(
         "created_at": now,
         "updated_at": now,
     }
+    _queue_project_assignment_notifications(project)
     PROJECTS_STORE.append(project)
     store.NEXT_PROJECT_ID += 1
     inquiry.update({"status": "accepted", "accepted_at": now, "project_id": project["id"], "updated_at": now})
     save_stores()
+    background_tasks.add_task(_dispatch_project_assignment_email, project["id"])
     _audit(actor, "inquiry.accepted_project_created", "project", project["id"], {"inquiry_id": inquiry_id})
     _audit(actor, "inquiry.converted", "inquiry", inquiry_id, {"from": old_status, "project_id": project["id"]})
     return {"inquiry": inquiry, "project": project}
@@ -700,7 +799,11 @@ def list_projects(actor: dict = Depends(require_founder)):
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
-def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
+def create_project(
+    payload: AdminProjectCreate,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
     now = datetime.now(timezone.utc).isoformat()
     project_data = payload.model_dump(mode="json")
     project_data.pop("payments", None)
@@ -724,6 +827,7 @@ def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_fo
         "created_at": now,
         "updated_at": now,
     }
+    _queue_project_assignment_notifications(project)
     PROJECTS_STORE.append(project)
     store.NEXT_PROJECT_ID += 1
     save_stores()
@@ -735,6 +839,7 @@ def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_fo
             "receipt_reference": payment["receipt_reference"],
             "founder": payment["founder"],
         })
+    background_tasks.add_task(_dispatch_project_assignment_email, project["id"])
     serialized = _project_records([project])[0]
     return {**serialized, "payments": _project_payments(project["id"])}
 
@@ -747,9 +852,15 @@ def get_project(project_id: int, actor: dict = Depends(require_founder)):
 
 
 @router.patch("/projects/{project_id}")
-def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = Depends(require_founder)):
+def update_project(
+    project_id: int,
+    payload: AdminProjectUpdate,
+    background_tasks: BackgroundTasks,
+    actor: dict = Depends(require_founder),
+):
     project = _project(project_id)
     changes = payload.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+    reassigned = bool(changes.get("owner_founder") and changes.get("owner_founder") != project.get("owner_founder"))
     if changes.get("owner_founder"):
         changes["owner_founder"] = _validate_owner(str(changes["owner_founder"]))
         changes["owner"] = _owner_name(changes["owner_founder"])
@@ -766,14 +877,41 @@ def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = D
             changes["progress"] = 0
     old = {key: project.get(key) for key in changes}
     project.update(changes)
+    if reassigned:
+        _queue_project_assignment_notifications(project)
     project["updated_at"] = datetime.now(timezone.utc).isoformat()
     ledger_payments = _project_payments(project_id)
     project["received_amount"] = sum(max(_amount(payment.get("amount")), 0) for payment in ledger_payments)
     project["pending_amount"] = max(max(_amount(project.get("agreed_amount")), 0) - project["received_amount"], 0)
     save_stores()
     _audit(actor, "project.updated", "project", project_id, {"before": old, "after": changes})
+    if reassigned:
+        background_tasks.add_task(_dispatch_project_assignment_email, project_id)
     serialized = _project_records([project])[0]
     return {**serialized, "payments": _project_payments(project_id)}
+
+
+@router.patch("/projects/{project_id}/assignment")
+def respond_to_project_assignment(
+    project_id: int,
+    payload: ProjectAssignmentResponse,
+    actor: dict = Depends(require_founder),
+):
+    project = _project(project_id)
+    if str(project.get("owner_founder") or "").strip().lower() != str(actor.get("email") or "").strip().lower():
+        raise HTTPException(status_code=403, detail="Only the assigned founder can respond to this assignment")
+    if project.get("assignment_status", "pending") != "pending":
+        raise HTTPException(status_code=409, detail="Project assignment has already been answered")
+    result = "accepted" if payload.status in {"accepted", "accept"} else "rejected"
+    now = datetime.now(timezone.utc).isoformat()
+    project["assignment_status"] = result
+    project["assignment_responded_at"] = now
+    project["updated_at"] = now
+    save_stores()
+    audit_log = _audit(actor, f"project.assignment_{result}", "project", project_id)
+    serialized = _project_records([project])[0]
+    serialized["payments"] = _project_payments(project_id)
+    return {**serialized, "audit_log": audit_log}
 
 
 @router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -832,6 +970,38 @@ def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: d
 def list_project_payments(project_id: int, actor: dict = Depends(require_founder)):
     _project(project_id)
     return _project_payments(project_id)
+
+
+@router.get("/receipts/{receipt_reference}")
+def view_payment_receipt(
+    receipt_reference: str,
+    download: bool = False,
+    actor: dict = Depends(require_founder),
+):
+    payment = next(
+        (item for item in PROJECT_PAYMENTS_STORE if item.get("receipt_reference") == receipt_reference or item.get("receipt_id") == receipt_reference),
+        None,
+    )
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment receipt not found")
+    receipt = _json_safe(payment)
+    if not download:
+        return receipt
+    content = (
+        f"AsvaTech Payment Receipt\n"
+        f"Receipt reference: {receipt.get('receipt_reference', '')}\n"
+        f"Project ID: {receipt.get('project_id', '')}\n"
+        f"Amount: {receipt.get('amount', '')}\n"
+        f"Date: {receipt.get('payment_date', receipt.get('date', ''))}\n"
+        f"Mode: {receipt.get('mode', '')}\n"
+        f"Received by: {receipt.get('founder_name', receipt.get('founder', ''))}\n"
+        f"Note: {receipt.get('note', '')}\n"
+    )
+    return Response(
+        content=content,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{receipt_reference}.txt"'},
+    )
 
 
 @router.get("/team")
