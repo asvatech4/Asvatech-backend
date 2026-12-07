@@ -168,6 +168,63 @@ def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None =
         save_stores()
 
 
+def dispatch_inquiry_follow_up_notifications(inquiry_id: int, follow_up_id: int) -> None:
+    inquiry = _inquiry_by_id(inquiry_id)
+    if inquiry is None:
+        return
+    follow_up = next(
+        (item for item in inquiry.get("follow_ups", []) if item.get("id") == follow_up_id),
+        None,
+    )
+    if follow_up is None:
+        return
+    deliveries = follow_up.get("notifications", {})
+    for channel in ("email", "whatsapp"):
+        delivery = deliveries.get(channel, {})
+        payload = delivery.get("payload", {})
+        try:
+            if delivery.get("status") == "skipped":
+                continue
+            if channel == "email":
+                if not all((settings.smtp_host, settings.smtp_from_email)):
+                    raise RuntimeError("Email delivery is not configured (SMTP_HOST and SMTP_FROM_EMAIL are required).")
+                message = EmailMessage()
+                message["Subject"] = f"AsvaTech inquiry follow-up {inquiry['reference_code']}"
+                message["From"] = settings.smtp_from_email
+                message["To"] = payload["recipient"]
+                message.set_content(payload["message"])
+                with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
+                    smtp.starttls()
+                    if settings.smtp_username:
+                        smtp.login(settings.smtp_username, settings.smtp_password)
+                    smtp.send_message(message, to_addrs=[payload["recipient"]])
+            else:
+                if not all((settings.twilio_account_sid, settings.twilio_auth_token, settings.twilio_whatsapp_from)):
+                    raise RuntimeError("WhatsApp delivery is not configured (Twilio WhatsApp settings are required).")
+                url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.twilio_account_sid}/Messages.json"
+                response = httpx.post(
+                    url,
+                    auth=(settings.twilio_account_sid, settings.twilio_auth_token),
+                    data={
+                        "From": settings.twilio_whatsapp_from,
+                        "To": f"whatsapp:{payload['recipient']}",
+                        "Body": payload["message"],
+                    },
+                    timeout=20,
+                )
+                response.raise_for_status()
+            delivery.update({"status": "sent", "error_message": None})
+        except Exception as exc:
+            delivery.update({"status": "failed", "error_message": str(exc)[:500]})
+            logger.exception(
+                "inquiry_follow_up_notification_failed",
+                extra={"event": "inquiry_follow_up_notification_failed", "channel": channel, "inquiry_id": inquiry_id},
+            )
+        delivery["updated_at"] = datetime.now(timezone.utc).isoformat()
+    inquiry["updated_at"] = datetime.now(timezone.utc).isoformat()
+    save_stores()
+
+
 @router.post("/contact", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 @router.post("/inquiries", status_code=status.HTTP_201_CREATED)
 def create_inquiry(
