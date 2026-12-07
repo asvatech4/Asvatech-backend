@@ -58,8 +58,14 @@ def get_engine() -> Engine:
             metadata.create_all(engine)
             audit_columns = {column["name"] for column in inspect(engine).get_columns("audit_logs")}
             if "actor_name" not in audit_columns:
-                with engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE audit_logs ADD COLUMN actor_name VARCHAR(320) NOT NULL DEFAULT ''"))
+                try:
+                    with engine.begin() as connection:
+                        connection.execute(text("ALTER TABLE audit_logs ADD COLUMN actor_name VARCHAR(320) NOT NULL DEFAULT ''"))
+                except Exception:
+                    # Concurrent workers may both observe the old schema. Only
+                    # treat the race as successful if the column now exists.
+                    if "actor_name" not in {column["name"] for column in inspect(engine).get_columns("audit_logs")}:
+                        raise
             _engines[url] = engine
         return engine
 
