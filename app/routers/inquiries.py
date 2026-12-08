@@ -142,6 +142,7 @@ def _dispatch_whatsapp(inquiry: dict) -> None:
     response.raise_for_status()
 
 
+@store.synchronized_store_write
 def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None = None) -> None:
     inquiry = _inquiry_by_id(inquiry_id)
     if inquiry is None:
@@ -170,6 +171,7 @@ def dispatch_inquiry_notifications(inquiry_id: int, channels: list[str] | None =
 
 @router.post("/contact", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 @router.post("/inquiries", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def create_inquiry(
     payload: InquiryCreate,
     request: Request,

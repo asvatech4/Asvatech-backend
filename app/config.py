@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 class Settings(BaseSettings):
     app_name: str = "AsvaTech API"
@@ -20,5 +20,23 @@ class Settings(BaseSettings):
     twilio_auth_token: str = ""
     twilio_whatsapp_from: str = ""
     model_config = ConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value):
+        if not isinstance(value, str):
+            return value
+        value = value.strip()
+        if value.startswith("postgres://"):
+            return "postgresql+psycopg://" + value.removeprefix("postgres://")
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg://" + value.removeprefix("postgresql://")
+        return value
+
+    @model_validator(mode="after")
+    def require_persistent_database_in_production(self):
+        if self.app_env.strip().lower() in {"prod", "production"} and not self.database_url.startswith("postgresql+"):
+            raise ValueError("DATABASE_URL must use PostgreSQL in production; SQLite storage may be ephemeral")
+        return self
 
 settings = Settings()

@@ -1,15 +1,21 @@
 import json
 import math
+import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import wraps
+from pathlib import Path
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.database import app_state, audit_logs, get_engine
 from app.seed_real import COMPANY_INFO, FOUNDER_EMAILS, REAL_TEAM, REAL_WORKSPACE_STATE, SEEDED_FOUNDER_PASSWORD
-from app.security import hash_password, verify_password
+from app.security import hash_password
+from app.config import settings
 
 USERS_STORE: dict[str, dict] = {}
 OTP_STORE: dict[str, dict] = {}
@@ -28,7 +34,9 @@ NEXT_TEAM_ID = 1
 NEXT_PAYMENT_ID = 1
 
 _stores_initialized = False
+_initialized_database_url: str | None = None
 _store_lock = threading.RLock()
+_write_lock_state = threading.local()
 
 
 def _json_default(value: object) -> str:
@@ -80,6 +88,52 @@ def _normalize_stored_email(value: object) -> str | None:
     return normalized or None
 
 
+def _recalculate_project_financials() -> bool:
+    payments_by_project: dict[int, float] = {}
+    for payment in PROJECT_PAYMENTS_STORE:
+        try:
+            project_id = int(payment.get("project_id"))
+            amount = float(payment.get("amount", 0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(amount):
+            payments_by_project[project_id] = payments_by_project.get(project_id, 0.0) + max(amount, 0.0)
+
+    changed = False
+    for project in PROJECTS_STORE:
+        try:
+            project_id = int(project.get("id", 0))
+        except (TypeError, ValueError):
+            continue
+        try:
+            agreed_amount = float(project.get("agreed_amount", 0))
+        except (TypeError, ValueError):
+            agreed_amount = 0.0
+        if not math.isfinite(agreed_amount):
+            agreed_amount = 0.0
+        agreed_amount = max(agreed_amount, 0.0)
+        if project_id in payments_by_project:
+            received_amount = payments_by_project[project_id]
+        else:
+            try:
+                received_amount = max(float(project.get("received_amount", 0)), 0.0)
+            except (TypeError, ValueError):
+                received_amount = 0.0
+            if not math.isfinite(received_amount):
+                received_amount = 0.0
+        values = {
+            "agreed_amount": agreed_amount,
+            "received_amount": received_amount,
+            "pending_amount": max(agreed_amount - received_amount, 0.0),
+            "payment_percentage": round(received_amount / agreed_amount * 100, 2) if agreed_amount else 0.0,
+        }
+        for key, value in values.items():
+            if project.get(key) != value:
+                project[key] = value
+                changed = True
+    return changed
+
+
 def _state_payload() -> dict:
     return {
         "users": USERS_STORE,
@@ -99,8 +153,84 @@ def _state_payload() -> dict:
     }
 
 
+@contextmanager
+def _cross_process_write_lock():
+    """Serialize snapshot writes across workers sharing the same database."""
+    engine = get_engine()
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as connection:
+            with connection.begin():
+                connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 1095979609})
+                yield
+        return
+
+    if engine.dialect.name == "sqlite":
+        database = engine.url.database
+        url_text = str(engine.url)
+        if not database or database == ":memory:" or "mode=memory" in url_text:
+            yield
+            return
+        if database.startswith("file:"):
+            database = database[5:].split("?", 1)[0]
+        lock_path = Path(database).expanduser().resolve().with_suffix(Path(database).suffix + ".write.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as lock_file:
+            if lock_file.seek(0, 2) == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                while True:
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        return
+
+    yield
+
+
+def synchronized_store_write(function):
+    """Refresh and serialize a route's full read-modify-write operation."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        depth = getattr(_write_lock_state, "depth", 0)
+        if depth:
+            _write_lock_state.depth = depth + 1
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _write_lock_state.depth = depth
+        with _store_lock:
+            with _cross_process_write_lock():
+                reload_stores(sync_seeded_founders=False)
+                _write_lock_state.depth = 1
+                try:
+                    return function(*args, **kwargs)
+                finally:
+                    _write_lock_state.depth = 0
+    return wrapped
+
+
 def save_stores() -> None:
     with _store_lock:
+        _recalculate_project_financials()
         payload = json.dumps(
             _json_safe(_state_payload()),
             default=_json_default,
@@ -125,21 +255,23 @@ def save_stores() -> None:
                     connection.execute(insert(app_state).values(id=1, payload=payload))
 
 
-def reload_stores() -> bool:
+def reload_stores(*, sync_seeded_founders: bool = True) -> bool:
     """Reload the durable snapshot, returning False if the database is empty."""
     global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
-    global _stores_initialized
+    global _stores_initialized, _initialized_database_url
     with _store_lock:
         engine = get_engine()
         with engine.connect() as connection:
             row = connection.execute(select(app_state.c.payload).where(app_state.c.id == 1)).first()
         if row is None:
             _stores_initialized = False
+            _initialized_database_url = None
             return False
         payload = json.loads(row.payload)
         if not isinstance(payload, dict):
             _stores_initialized = False
-            return False
+            _initialized_database_url = None
+            raise ValueError("Persisted app_state payload must be a JSON object; refusing to seed over existing data")
         USERS_STORE.clear()
         users = payload.get("users", {})
         email_fields_changed = False
@@ -213,9 +345,11 @@ def reload_stores() -> bool:
             project.setdefault("agreed_amount", 0.0)
             project.setdefault("received_amount", 0.0)
             project.setdefault("pending_amount", 0.0)
-        founders_changed = _sync_seeded_founders()
+        financials_changed = _recalculate_project_financials()
+        founders_changed = _sync_seeded_founders() if sync_seeded_founders else False
         _stores_initialized = True
-        if founders_changed or email_fields_changed:
+        _initialized_database_url = settings.database_url
+        if founders_changed or email_fields_changed or financials_changed:
             save_stores()
         return True
 
@@ -317,16 +451,20 @@ def record_audit(
 
 def initialize_stores() -> None:
     """Load persisted data on startup, seeding only a new/empty database."""
-    if _stores_initialized:
-        if _sync_seeded_founders():
-            save_stores()
-        return
-    if not reload_stores():
-        reset_and_seed_stores()
+    global _stores_initialized, _initialized_database_url
+    with _store_lock:
+        with _cross_process_write_lock():
+            if _stores_initialized and _initialized_database_url == settings.database_url:
+                if _sync_seeded_founders():
+                    save_stores()
+                return
+            _stores_initialized = False
+            if not reload_stores():
+                reset_and_seed_stores()
 
 
 def _sync_seeded_founders() -> bool:
-    """Ensure seeded founder accounts use the current password and access flags."""
+    """Ensure founder records have valid password hashes and access flags."""
     changed = False
     replacement_hash: str | None = None
     members_by_email = {member["email"].strip().lower(): member for member in REAL_TEAM}
@@ -345,7 +483,16 @@ def _sync_seeded_founders() -> bool:
             USERS_STORE[email] = user
             changed = True
         stored_hash = user.get("password_hash")
-        if not isinstance(stored_hash, str) or not verify_password(SEEDED_FOUNDER_PASSWORD, stored_hash):
+        valid_hash = False
+        if isinstance(stored_hash, str):
+            try:
+                salt, digest = stored_hash.split("$", 1)
+                bytes.fromhex(salt)
+                bytes.fromhex(digest)
+                valid_hash = len(salt) == 32 and len(digest) == 64
+            except ValueError:
+                pass
+        if not valid_hash:
             if replacement_hash is None:
                 replacement_hash = hash_password(SEEDED_FOUNDER_PASSWORD)
             user["password_hash"] = replacement_hash
@@ -361,7 +508,7 @@ def _sync_seeded_founders() -> bool:
 
 def reset_and_seed_stores() -> None:
     global NEXT_PROPOSAL_ID, NEXT_INQUIRY_ID, NEXT_PROJECT_ID, NEXT_TEAM_ID, NEXT_PAYMENT_ID
-    global _stores_initialized
+    global _stores_initialized, _initialized_database_url
 
     USERS_STORE.clear()
     OTP_STORE.clear()
@@ -420,4 +567,5 @@ def reset_and_seed_stores() -> None:
         "Vedant S. Kharabe structured QA & operational checklists",
     ])
     _stores_initialized = True
+    _initialized_database_url = settings.database_url
     save_stores()

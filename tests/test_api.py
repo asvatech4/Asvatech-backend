@@ -32,7 +32,11 @@ def client():
 
 def test_root_and_health(client):
     assert client.get("/").status_code == 200
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {
+        "status": "ok",
+        "database_dialect": "sqlite",
+        "persistent_storage": False,
+    }
     cors = client.options(
         "/api/company",
         headers={
