@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
+from app.database import storage_health
 from app.routers import admin, ai, auth, inquiries, proposals, workspace
 from app.store import initialize_stores
 
@@ -70,4 +71,4 @@ def root():
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", **storage_health()}

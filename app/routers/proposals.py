@@ -70,6 +70,7 @@ def _require_founder(authorization: str | None) -> dict:
 
 
 @router.post("/proposals", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def create_proposal(payload: ProposalCreate):
     now = datetime.now(timezone.utc).isoformat()
     reference_codes = {

@@ -8,7 +8,7 @@ import logging
 from app.config import settings
 from app.email_utils import normalize_email_input
 from app.seed_real import FOUNDER_EMAILS
-from app.store import OTP_STORE, USERS_STORE, record_audit, save_stores
+from app.store import OTP_STORE, USERS_STORE, record_audit, save_stores, synchronized_store_write
 from app.security import (
     decode_access_token,
     generate_otp,
@@ -89,6 +89,7 @@ def _founder_account(email: str) -> dict | None:
     return user
 
 
+@synchronized_store_write
 def _create_otp(email: str, purpose: str) -> str:
     code = generate_otp()
     OTP_STORE[_otp_key(email, purpose)] = {
@@ -156,7 +157,9 @@ def get_me(authorization: str | None = Header(default=None)):
 
 
 @router.patch("/me")
+@synchronized_store_write
 def update_me(req: ProfileUpdateRequest, user: dict = Depends(require_founder)):
+    user = USERS_STORE.get(str(user.get("email") or "").strip().lower(), user)
     old_name = user["full_name"]
     user["full_name"] = req.full_name.strip()
     save_stores()
@@ -166,6 +169,7 @@ def update_me(req: ProfileUpdateRequest, user: dict = Depends(require_founder)):
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
+@synchronized_store_write
 def register(req: RegisterRequest):
     email = req.email.strip().lower()
     if email in USERS_STORE:
@@ -197,6 +201,7 @@ def register(req: RegisterRequest):
 
 
 @router.post("/verify-otp")
+@synchronized_store_write
 def verify_otp(req: OtpVerifyRequest):
     email = req.email.strip().lower()
     purpose = (req.purpose or "register").strip().lower()
@@ -221,6 +226,7 @@ def verify_otp(req: OtpVerifyRequest):
 
 
 @router.post("/resend-otp")
+@synchronized_store_write
 def resend_otp(req: OtpResendRequest):
     email = req.email.strip().lower()
     if email not in USERS_STORE:
@@ -244,6 +250,7 @@ def resend_otp(req: OtpResendRequest):
 
 
 @router.post("/forgot-password")
+@synchronized_store_write
 def forgot_password(req: ForgotPasswordRequest):
     email = req.email.strip().lower()
     user = _founder_account(email)
@@ -261,6 +268,7 @@ def forgot_password(req: ForgotPasswordRequest):
 
 
 @router.post("/reset-password")
+@synchronized_store_write
 def reset_password(req: ResetPasswordRequest):
     email = req.email.strip().lower()
     user = _founder_account(email)

@@ -525,6 +525,7 @@ def list_founders(actor: dict = Depends(require_founder)):
 
 @router.patch("/inquiries/{inquiry_id}")
 @router.patch("/inquiries/{inquiry_id}/status")
+@store.synchronized_store_write
 def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dict = Depends(require_founder)):
     inquiry = next((item for item in INQUIRIES_STORE if item["id"] == inquiry_id), None)
     if inquiry is None:
@@ -579,6 +580,7 @@ def transition_inquiry(inquiry_id: int, payload: InquiryStatusUpdate, actor: dic
 
 
 @router.post("/inquiries/{inquiry_id}/follow-ups", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def create_inquiry_follow_up(
     inquiry_id: int,
     payload: InquiryFollowUpCreate,
@@ -602,6 +604,7 @@ def create_inquiry_follow_up(
     return follow_up
 
 
+@store.synchronized_store_write
 def _retry_inquiry_notifications(
     inquiry_id: int,
     background_tasks: BackgroundTasks,
@@ -652,6 +655,7 @@ def retry_inquiry_alert(
 
 
 @router.post("/inquiries/{inquiry_id}/convert", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def convert_inquiry(
     inquiry_id: int,
     payload: InquiryConvertRequest | None = None,
@@ -700,6 +704,7 @@ def list_projects(actor: dict = Depends(require_founder)):
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def create_project(payload: AdminProjectCreate, actor: dict = Depends(require_founder)):
     now = datetime.now(timezone.utc).isoformat()
     project_data = payload.model_dump(mode="json")
@@ -747,6 +752,7 @@ def get_project(project_id: int, actor: dict = Depends(require_founder)):
 
 
 @router.patch("/projects/{project_id}")
+@store.synchronized_store_write
 def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = Depends(require_founder)):
     project = _project(project_id)
     changes = payload.model_dump(mode="json", exclude_unset=True, exclude_none=True)
@@ -777,6 +783,7 @@ def update_project(project_id: int, payload: AdminProjectUpdate, actor: dict = D
 
 
 @router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+@store.synchronized_store_write
 def delete_project(project_id: int, actor: dict = Depends(require_founder)):
     project = _project(project_id)
     if any(payment["project_id"] == project_id for payment in PROJECT_PAYMENTS_STORE):
@@ -787,6 +794,7 @@ def delete_project(project_id: int, actor: dict = Depends(require_founder)):
 
 
 @router.post("/projects/{project_id}/payments", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def add_project_payment(project_id: int, payload: ProjectPaymentCreate, actor: dict = Depends(require_founder)):
     project = _project(project_id)
     payment = _create_payment_record(
@@ -848,6 +856,7 @@ def get_team_member(member_id: int, actor: dict = Depends(require_founder)):
 
 
 @router.post("/team", status_code=status.HTTP_201_CREATED)
+@store.synchronized_store_write
 def create_team_member(payload: TeamCreate, actor: dict = Depends(require_founder)):
     member = {"id": store.NEXT_TEAM_ID, **payload.model_dump(mode="json")}
     TEAM_STORE.append(member)
@@ -858,6 +867,7 @@ def create_team_member(payload: TeamCreate, actor: dict = Depends(require_founde
 
 
 @router.patch("/team/{member_id}")
+@store.synchronized_store_write
 def update_team_member(member_id: int, payload: TeamUpdate, actor: dict = Depends(require_founder)):
     member = next((item for item in TEAM_STORE if item["id"] == member_id), None)
     if member is None:
@@ -871,6 +881,7 @@ def update_team_member(member_id: int, payload: TeamUpdate, actor: dict = Depend
 
 
 @router.delete("/team/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
+@store.synchronized_store_write
 def delete_team_member(member_id: int, actor: dict = Depends(require_founder)):
     member = next((item for item in TEAM_STORE if item["id"] == member_id), None)
     if member is None:
@@ -903,5 +914,6 @@ def dashboard_summary(actor: dict = Depends(require_founder)):
 
 
 @router.patch("/settings/profile")
+@store.synchronized_store_write
 def update_admin_profile(payload: ProfileUpdateRequest, actor: dict = Depends(require_founder)):
     return update_me(payload, actor)

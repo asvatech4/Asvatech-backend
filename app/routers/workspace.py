@@ -14,6 +14,7 @@ from app.store import ACTIVITY_STORE, INQUIRIES_STORE, PROJECTS_STORE, PROPOSALS
 from app.routers.auth import _user_public
 from app.validation import CleanStr, normalize_project_lifecycle
 from app.email_utils import normalize_email_input
+from app.store import synchronized_store_write
 
 router = APIRouter(prefix="/api", tags=["Workspace & Team"])
 
@@ -153,6 +154,7 @@ def list_workspace_projects(authorization: str | None = Header(default=None)):
     return PROJECTS_STORE
 
 @router.post("/workspace/projects", status_code=status.HTTP_201_CREATED)
+@synchronized_store_write
 def create_workspace_project(payload: ProjectCreate, authorization: str | None = Header(default=None)):
     founder = _require_founder(authorization)
     existing_ids = []
@@ -202,6 +204,7 @@ def create_workspace_project(payload: ProjectCreate, authorization: str | None =
     return item
 
 @router.patch("/workspace/projects/{project_id}")
+@synchronized_store_write
 def update_workspace_project(
     project_id: int,
     payload: ProjectProgressUpdate,
